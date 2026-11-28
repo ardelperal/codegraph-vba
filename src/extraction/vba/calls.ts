@@ -544,3 +544,202 @@ export function detectWithMemberCall(line: string): { member: string } | null {
   if (RUNTIME_RECEIVER_BLACKLIST.has(member)) return null;
   return { member };
 }
+
+/** Issue #334: how a member access touches the property it names. */
+export type MemberAccessKind = 'get' | 'let' | 'set';
+
+/**
+ * Issue #334: `recv.Member` where `recv` starts a chain — not preceded by an
+ * identifier character, `.`, `]` or `!`. Groups (1)/(2) receiver, (3)/(4)
+ * member. Only the FIRST segment of a chain matches: after `a.Hijo` the
+ * scan resumes on `.IDCalc`, whose `.` blocks a new receiver match.
+ */
+const MEMBER_ACCESS_RE =
+  /(?<![\p{L}\p{N}_.\]!])(?:\[([^\]]+)\]|(\p{L}[\p{L}\p{N}_]*))\.(?:\[([^\]]+)\]|(\p{L}[\p{L}\p{N}_]*))/gu;
+
+/**
+ * Issue #334: a receiver-less `.Member` inside a `With` block — the `.` is
+ * not preceded by an identifier character, `)`, `]`, `.` or `!`.
+ */
+const WITH_MEMBER_ACCESS_RE =
+  /(?<![\p{L}\p{N}_)\].!])\.(?:\[([^\]]+)\]|(\p{L}[\p{L}\p{N}_]*))/gu;
+
+/**
+ * Issue #334: the condition of a single-line `If <cond> Then <body>`, as the
+ * text `If <cond> Then`. `splitSingleLineIfClauses` keeps only the body, so
+ * the call sweep scans the condition for member reads separately. Returns
+ * null when `line` is not a single-line `If`.
+ */
+export function singleLineIfCondition(line: string): string | null {
+  const m = /^If\s[\s\S]+?\bThen\b(?=\s+\S)/i.exec(line.trimStart());
+  return m ? m[0] : null;
+}
+
+/**
+ * Issue #334: classify one member access inside a statement clause. A write
+ * is the clause's assignment target: `recv.Prop = v` / `Let recv.Prop = v`
+ * (`let`) or `Set recv.Prop = o` (`set`). Everything else — the right-hand
+ * side, an argument, a condition, a concatenation, the first segment of a
+ * longer chain (`a.Hijo.X = 1` reads `Hijo`) — is a read (`get`).
+ */
+function classifyMemberAccess(clause: string, start: number, end: number): MemberAccessKind {
+  if (!/^\s*=(?![=<>])/.test(clause.slice(end))) return 'get';
+  const prefix = clause.slice(0, start).trim();
+  if (prefix === '' || /^Let$/i.test(prefix)) return 'let';
+  if (/^Set$/i.test(prefix)) return 'set';
+  return 'get';
+}
+
+/**
+ * Issue #334: pick this file's own accessor for `Me.<member>`. `get` takes a
+ * `Property Get` or a plain Sub/Function; `let`/`set` only their accessor.
+ */
+function findSameFileAccessor(
+  ctx: VbaExtractorContext,
+  member: string,
+  access: MemberAccessKind,
+): ProcInfo | undefined {
+  let bucket = ctx.localProcs.get(member);
+  if (!bucket) {
+    const lower = member.toLowerCase();
+    for (const [name, procs] of ctx.localProcs) {
+      if (name.toLowerCase() === lower) {
+        bucket = procs;
+        break;
+      }
+    }
+  }
+  if (!bucket) return undefined;
+  return bucket.find((proc) => {
+    const node = ctx.functionNodeByStartLine.get(proc.startLine);
+    const accessor = (node?.metadata as Record<string, unknown> | undefined)?.accessor;
+    return access === 'get' ? accessor === undefined || accessor === 'get' : accessor === access;
+  });
+}
+
+/**
+ * Issue #334: emit one member-access edge. Typed project-class receivers get
+ * a per-access stub `${type}.${member}` that the post-extraction resolver
+ * narrows by accessor (and removes when nothing matches). `Me` in a class or
+ * form module links straight to the same-file accessor.
+ */
+function emitMemberAccess(
+  ctx: VbaExtractorContext,
+  from: ProcInfo,
+  receiver: string,
+  member: string,
+  access: MemberAccessKind,
+  lineNum: number,
+  col: number,
+): void {
+  if (/^me$/i.test(receiver)) {
+    if (!/\.(?:cls|frm)$/i.test(ctx.filePath)) return;
+    const proc = findSameFileAccessor(ctx, member, access);
+    if (!proc) return;
+    const sourceId = ctx.findOrCreateFunctionNodeId(from);
+    const targetId = ctx.findOrCreateFunctionNodeId(proc);
+    if (sourceId === targetId) return;
+    const dedupeKey = `${from.name}->${proc.qualifiedName}@${lineNum}${access === 'get' ? '' : `:${access}`}`;
+    if (ctx.callDedupe.has(dedupeKey)) return;
+    ctx.callDedupe.add(dedupeKey);
+    ctx.edges.push({
+      source: sourceId,
+      target: targetId,
+      kind: 'calls',
+      provenance: 'heuristic',
+      metadata: {
+        synthesizedBy: 'vba-member-access',
+        receiverType: ctx.classNamePrefix ?? ctx.moduleName ?? receiver,
+        member: proc.name,
+        access,
+      },
+      line: lineNum,
+      column: col,
+    });
+    return;
+  }
+
+  if (!ctx.isLocalProjectClassVar(receiver)) return;
+  const receiverType = ctx.resolveReceiverType(receiver);
+  if (isRuntimeObject(receiverType)) return;
+  const qualified = `${receiverType}.${member}`;
+  const dedupeKey = `${from.name}->${qualified}@${lineNum}${access === 'get' ? '' : `:${access}`}`;
+  if (ctx.callDedupe.has(dedupeKey)) return;
+  ctx.callDedupe.add(dedupeKey);
+
+  const synthId = generateNodeId(ctx.filePath, 'function', `${qualified}#${access}`, lineNum);
+  if (!ctx.synthFunctionNodeIds.has(synthId)) {
+    ctx.synthFunctionNodeIds.add(synthId);
+    ctx.nodes.push({
+      id: synthId,
+      kind: 'function',
+      name: qualified,
+      qualifiedName: qualified,
+      filePath: ctx.filePath,
+      language: 'vba',
+      startLine: lineNum,
+      endLine: lineNum,
+      startColumn: col,
+      endColumn: col + qualified.length,
+      visibility: 'public',
+      metadata: { stub: true, access },
+      updatedAt: Date.now(),
+    });
+  }
+  ctx.edges.push({
+    source: ctx.findOrCreateFunctionNodeId(from),
+    target: synthId,
+    kind: 'calls',
+    provenance: 'heuristic',
+    metadata: {
+      synthesizedBy: 'vba-member-access',
+      stub: true,
+      receiverType,
+      member,
+      access,
+    },
+    line: lineNum,
+    column: col,
+  });
+}
+
+/**
+ * Issue #334: member access (`obj.Prop`, `.Prop` inside `With`, `Me.Prop`,
+ * the first segment of `obj.Prop.Sub`) anywhere in one statement clause.
+ * Runs AFTER the statement/qualified/`With` call detectors so their
+ * `callDedupe` keys suppress a second edge for a call they already emitted.
+ * `clause` is string-masked and comment-free. `withReceiver` is the active
+ * `With` subject for receiver-less `.Member` (empty/undefined: none).
+ */
+export function scanMemberAccess(
+  ctx: VbaExtractorContext,
+  clause: string,
+  from: ProcInfo,
+  lineNum: number,
+  withReceiver: string | undefined,
+): void {
+  // `:=` is a named argument, every other `:` separates statements.
+  for (const stmt of clause.split(/:(?!=)/)) {
+    if (!stmt.trim()) continue;
+    MEMBER_ACCESS_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = MEMBER_ACCESS_RE.exec(stmt)) !== null) {
+      const receiver = m[1] ?? m[2] ?? '';
+      const member = m[3] ?? m[4] ?? '';
+      if (!receiver || !member) continue;
+      if (CALL_KEYWORD_BLACKLIST.has(member)) continue;
+      const access = classifyMemberAccess(stmt, m.index, m.index + m[0].length);
+      if (access !== 'get') continue;
+      emitMemberAccess(ctx, from, receiver, member, access, lineNum, m.index);
+    }
+    if (!withReceiver) continue;
+    WITH_MEMBER_ACCESS_RE.lastIndex = 0;
+    while ((m = WITH_MEMBER_ACCESS_RE.exec(stmt)) !== null) {
+      const member = m[1] ?? m[2] ?? '';
+      if (!member || CALL_KEYWORD_BLACKLIST.has(member)) continue;
+      const access = classifyMemberAccess(stmt, m.index, m.index + m[0].length);
+      if (access !== 'get') continue;
+      emitMemberAccess(ctx, from, withReceiver, member, access, lineNum, m.index);
+    }
+  }
+}

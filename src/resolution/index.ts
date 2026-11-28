@@ -50,6 +50,15 @@ export type RepointDecision =
   | 'declined-ambiguous'
   | 'declined-not-found';
 
+/**
+ * Issue #334: a stub synthesized for a member access (`obj.Prop`) — its node
+ * metadata records the accessor (`get`/`let`/`set`) the access touches.
+ */
+function isVbaMemberAccessStub(stub: Node): boolean {
+  const access = stub.metadata?.access;
+  return access === 'get' || access === 'let' || access === 'set';
+}
+
 /** Resolver verdict for one VBA call-stub: the decision plus the real target when repointing. */
 interface StubResolution {
   decision: RepointDecision;
@@ -2042,6 +2051,20 @@ export class ReferenceResolver {
       const incoming = this.queries.getIncomingEdges(stub.id, ['calls']);
 
       if (resolution.decision !== 'reponted-to-real' || !resolution.target) {
+        // Issue #334: a member access that names no Sub/Function/accessor of
+        // the receiver class (a public field, an unknown member) is not a
+        // call at all. Drop the edge and its stub instead of leaving a
+        // dangling `declined-not-found` stub in the graph.
+        if (
+          resolution.decision === 'declined-not-found' &&
+          isVbaMemberAccessStub(stub)
+        ) {
+          for (const edge of incoming) {
+            if (edge.id !== undefined) this.queries.deleteEdgeById(edge.id);
+          }
+          this.queries.deleteNode(stub.id);
+          continue;
+        }
         // #110: declined — stamp WHY on each incoming edge for observability
         // (runtime-object vs ambiguous vs genuine miss) and keep the edge
         // `stub:true` pointing at the synthetic node. Re-pointing the edge to
@@ -2366,11 +2389,21 @@ export class ReferenceResolver {
    * fallback).
    */
   private resolveVbaCallStubTarget(stub: Node, stubIds: Set<string>): StubResolution {
+    // Issue #334: a member-access stub carries the accessor it touches.
+    // `get` accepts a `Property Get` or a plain Sub/Function; `let`/`set`
+    // accept only their own accessor, so a write never lands on the Get.
+    const access = stub.metadata?.access;
+    const matchesAccess = (n: Node): boolean => {
+      if (access !== 'get' && access !== 'let' && access !== 'set') return true;
+      const accessor = n.metadata?.accessor;
+      return access === 'get' ? accessor === undefined || accessor === 'get' : accessor === access;
+    };
     const isRealCandidate = (n: Node) =>
       n.id !== stub.id &&
       !stubIds.has(n.id) &&
       n.kind === 'function' &&
-      n.language === 'vba';
+      n.language === 'vba' &&
+      matchesAccess(n);
 
     // `stub.qualifiedName` is `${receiver}.${member}`. The receiver drives the
     // runtime-object classification when no real target is found (#110).

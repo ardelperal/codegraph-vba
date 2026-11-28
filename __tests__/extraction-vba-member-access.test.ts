@@ -73,7 +73,7 @@ function callerNames(cg: CodeGraph, target: Node): string[] {
 }
 
 function edgesInto(cg: CodeGraph, target: Node): Edge[] {
-  return cg.getIncomingEdges(target.id);
+  return cg.getIncomingEdges(target.id).filter((e) => e.kind === 'calls');
 }
 
 const ANEXO = cls('Anexo', [
@@ -163,6 +163,24 @@ const FILES = {
 };
 
 describe('VBA member access edges (#334)', () => {
+  it('G1: Property Get reads through member access have callers, commented code and strings do not', async () => {
+    const cg = await buildProject(FILES);
+    const idCalc = fn(cg, 'Anexo.IDCalc');
+    expect(callerNames(cg, idCalc)).toEqual(['ConWith', 'EnArgumento', 'Explicito', 'Interno']);
+    for (const e of edgesInto(cg, idCalc)) {
+      expect((e.metadata as Record<string, unknown>).access).toBe('get');
+    }
+  });
+
+  it('G1: obj.Prop.Sub reads the first property, not the member of the next segment', async () => {
+    const cg = await buildProject(FILES);
+    const hijoGet = fn(cg, 'Anexo.Hijo', 'get');
+    expect(callerNames(cg, hijoGet)).toContain('Encadenado');
+    // `a.Hijo.IDCalc` reads Otra.IDCalc through an untyped intermediate:
+    // it must not be linked to Anexo.IDCalc.
+    expect(callerNames(cg, fn(cg, 'Anexo.IDCalc'))).not.toContain('Encadenado');
+  });
+
   it('G2: member calls resolve to the receiver class, never to another class sharing the name', async () => {
     const cg = await buildProject(FILES);
     expect(callerNames(cg, fn(cg, 'Anexo.Registrar'))).toEqual(['ConWith', 'WithAnidado']);
@@ -197,5 +215,21 @@ describe('VBA member access edges (#334)', () => {
     expect(rows).toEqual([
       { reference_name: 'a.Registrar', reference_kind: 'member-with', status: 'failed' },
     ]);
+  });
+
+  it('member access to a public field or unknown member leaves no stub node behind', async () => {
+    const cg = await buildProject({
+      'src/classes/Campo.cls': cls('Campo', ['Public Valor As Long']),
+      'src/classes/Usa.cls': cls('Usa', [
+        'Public Sub Lee(ByVal c As Campo)',
+        '    c.Valor = c.Valor + 1',
+        'End Sub',
+      ]),
+    });
+    const stubs = cg
+      .searchNodes('Valor', { languages: ['vba'], kinds: ['function'], limit: 50 })
+      .map((r) => r.node)
+      .filter((n) => n.qualifiedName === 'Campo.Valor');
+    expect(stubs).toEqual([]);
   });
 });

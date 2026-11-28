@@ -217,6 +217,21 @@ describe('VBA member access edges (#334)', () => {
     ]);
   });
 
+  it('G3: Property Let and Property Set writes get their own access kind', async () => {
+    const cg = await buildProject(FILES);
+    const nombreLet = fn(cg, 'Anexo.Nombre', 'let');
+    expect(callerNames(cg, nombreLet)).toEqual(['ConWith', 'Escribe']);
+    for (const e of edgesInto(cg, nombreLet)) {
+      expect((e.metadata as Record<string, unknown>).access).toBe('let');
+    }
+    // A write never lands on the Get accessor.
+    expect(callerNames(cg, fn(cg, 'Anexo.Nombre', 'get'))).toEqual([]);
+
+    const hijoSet = fn(cg, 'Anexo.Hijo', 'set');
+    expect(callerNames(cg, hijoSet)).toEqual(['Escribe']);
+    expect((edgesInto(cg, hijoSet)[0]!.metadata as Record<string, unknown>).access).toBe('set');
+  });
+
   it('member access to a public field or unknown member leaves no stub node behind', async () => {
     const cg = await buildProject({
       'src/classes/Campo.cls': cls('Campo', ['Public Valor As Long']),

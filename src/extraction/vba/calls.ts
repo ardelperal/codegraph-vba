@@ -729,7 +729,6 @@ export function scanMemberAccess(
       if (!receiver || !member) continue;
       if (CALL_KEYWORD_BLACKLIST.has(member)) continue;
       const access = classifyMemberAccess(stmt, m.index, m.index + m[0].length);
-      if (access !== 'get') continue;
       emitMemberAccess(ctx, from, receiver, member, access, lineNum, m.index);
     }
     if (!withReceiver) continue;
@@ -738,7 +737,6 @@ export function scanMemberAccess(
       const member = m[1] ?? m[2] ?? '';
       if (!member || CALL_KEYWORD_BLACKLIST.has(member)) continue;
       const access = classifyMemberAccess(stmt, m.index, m.index + m[0].length);
-      if (access !== 'get') continue;
       emitMemberAccess(ctx, from, withReceiver, member, access, lineNum, m.index);
     }
   }

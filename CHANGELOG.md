@@ -9,6 +9,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+
+## [2.3.0] - 2026-11-28
+
 ### New Features
 
 - VBA forms: a user-defined VBA function is now linked when an Access design expression or SQL calls it. This covers nested or combined event expressions (`=Nz(MiFunc(1),0)`), `=` expressions in `ControlSource`, `DefaultValue` and `ValidationRule`, `RowSource`/`RecordSource` SQL, and saved queries. Only public procedures of `.bas` modules or of the form's own `.cls` are linked. Built-ins such as `Nz`, `IIf` and `DLookup` produce no edge, and a name defined in two modules fails closed. Edges are tagged `vba-expression-udf` / `vba-sql-udf`. Conditional formatting is not covered, because SaveAsText stores it as a binary blob. (#335)
@@ -19,7 +22,6 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - SQL: a table right after `FROM (` or `JOIN (`, as in Access nested joins (`FROM ((A INNER JOIN B ON …) INNER JOIN C ON …)`), now gets its edge in form properties, SQL in VBA strings and saved queries. (#335)
 
 **Reindex needed:** run `codegraph index` on existing projects to see the new edges.
-
 
 ## [2.2.0] - 2026-11-28
 
@@ -294,3 +296,4 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 [2.1.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.1.0
 [2.1.1]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.1.1
 [2.2.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.2.0
+[2.3.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.3.0

@@ -13,6 +13,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `codegraph-vba upgrade` no longer rewrites agent instruction files, MCP entries or the Claude prompt hook by default. Add `--refresh-agents` to refresh them. (#332)
 
+### New Features
+
+- Windows: `scripts/compat/install-codegraph-shim.ps1` builds and installs a canonical `codegraph` launcher that resolves to the installed `@aroman22/codegraph-vba` package, for tools that expect the `codegraph` command (such as gentle-ai). It takes structured argv (no `cmd /c`), honours an absolute `CODEGRAPH_NPM_SHIM`, never hangs on a stalled npm, keeps your existing user `PATH` entries intact when adding itself, and tells you to stop a running MCP server if it cannot replace an in-use `codegraph.exe`.
+
 ### Fixes
 
 - `install` no longer adds a CodeGraph block to an agent instruction file that gentle-ai manages, and reports that file as skipped. A CodeGraph block left in such a file by an earlier install stays there; remove it by hand. (#332)

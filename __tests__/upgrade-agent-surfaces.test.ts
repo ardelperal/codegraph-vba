@@ -187,6 +187,60 @@ describe('Issue #332 — fixture home with a gentle-ai-managed CLAUDE.md', () =>
       expect(calls.some((c) => c.args.includes('--refresh'))).toBe(false);
     });
 
+    it('--refresh-agents is not silently dropped when already up to date', async () => {
+      const { deps, calls, logs } = fakeDeps({ resolveLatest: async () => '1.0.0', installedPackageVersion: '1.0.0' });
+
+      const code = await runUpgrade({ refreshAgents: true }, deps);
+
+      expect(code).toBe(0);
+      expect(calls).toContainEqual({ cmd: 'codegraph', args: ['install', '--refresh'] });
+      expect(fs.existsSync(path.join(tmpHome, '.claude', 'settings.json'))).toBe(true);
+      expect(logs.join('\n')).toMatch(/Already up to date/);
+      expect(logs.join('\n')).toMatch(/--refresh-agents/);
+    });
+
+    it('--check with --refresh-agents refreshes nothing and says the flag was not applied', async () => {
+      const before = snapshot(tmpHome);
+      for (const latest of ['1.0.0', '2.0.0']) {
+        const { deps, calls, logs } = fakeDeps({ resolveLatest: async () => latest });
+
+        const code = await runUpgrade({ check: true, refreshAgents: true }, deps);
+
+        expect(code).toBe(0);
+        expect(calls).toEqual([]);
+        expect(logs.join('\n')).toMatch(/--refresh-agents was not applied: --check only reports/);
+      }
+      expect(snapshot(tmpHome)).toEqual(before);
+    });
+
+    it('--check without --refresh-agents does not mention the flag', async () => {
+      const { deps, logs } = fakeDeps({ resolveLatest: async () => '1.0.0' });
+
+      await runUpgrade({ check: true }, deps);
+
+      expect(logs.join('\n')).not.toMatch(/refresh-agents/);
+    });
+
+    it('npx with --refresh-agents refreshes nothing and says it needs a global install', async () => {
+      const before = snapshot(tmpHome);
+      const { deps, calls, logs } = fakeDeps({ method: { kind: 'npx' } });
+
+      const code = await runUpgrade({ refreshAgents: true }, deps);
+
+      expect(code).toBe(0);
+      expect(calls).toEqual([]);
+      expect(logs.join('\n')).toMatch(/--refresh-agents was not applied: it needs a global install/);
+      expect(snapshot(tmpHome)).toEqual(before);
+    });
+
+    it('a source checkout with --refresh-agents says the flag was not applied', async () => {
+      const { deps, logs } = fakeDeps({ method: { kind: 'source', root: tmpHome } });
+
+      await runUpgrade({ refreshAgents: true }, deps);
+
+      expect(logs.join('\n')).toMatch(/--refresh-agents was not applied: a source checkout/);
+    });
+
     it('CODEGRAPH_NO_PROMPT_HOOK=1 still disables the prompt hook under the opt-in', async () => {
       process.env.CODEGRAPH_NO_PROMPT_HOOK = '1';
       const { deps } = fakeDeps();

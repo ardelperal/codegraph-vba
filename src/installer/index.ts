@@ -246,6 +246,12 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     for (const file of result.files) {
       if (file.action === 'created') sawCreated = true;
       if (file.action === 'updated') sawUpdated = true;
+      if (file.action === 'skipped') {
+        // Issue #332: gentle-ai owns this file's CodeGraph guidance — it was
+        // left byte-identical, so say so instead of reporting "Updated".
+        clack.log.info(`${target.displayName}: skipped ${tildify(file.path)} (managed by gentle-ai)`);
+        continue;
+      }
       const verb = file.action === 'unchanged'
         ? 'Unchanged'
         : file.action === 'created' ? 'Created'

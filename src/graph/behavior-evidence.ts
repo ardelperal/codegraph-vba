@@ -276,6 +276,14 @@ function locationOf(filePath: string | undefined, line: number | undefined): str
   return line ? `${filePath}:${line}` : filePath;
 }
 
+/**
+ * Event wiring declared by an `=` expression in the layout: the whole-value
+ * `=Func()` handler and (issue #335) a UDF nested inside a larger expression.
+ */
+function isExpressionWiring(wiredBy: string | null): boolean {
+  return wiredBy === 'vba-expression-handler' || wiredBy === 'vba-expression-udf';
+}
+
 function metadataString(edge: Edge, key: string): string | null {
   const value = edge.metadata?.[key];
   return typeof value === 'string' ? value : null;
@@ -432,7 +440,7 @@ export function buildBehaviorEvidence(
       const scope: BehaviorBindingScope =
         metadataString(edge, 'scope') === 'form'
           ? 'form'
-          : wiredBy === 'vba-expression-handler'
+          : isExpressionWiring(wiredBy)
             ? 'expression'
             : 'control';
       handlers.push({
@@ -470,7 +478,7 @@ export function buildBehaviorEvidence(
         scope: binding
           ? metadataString(binding, 'scope') === 'form'
             ? 'form'
-            : wiredBy === 'vba-expression-handler'
+            : isExpressionWiring(wiredBy)
               ? 'expression'
               : 'control'
           : 'direct',

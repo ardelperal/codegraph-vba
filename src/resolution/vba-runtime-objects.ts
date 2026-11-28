@@ -3,6 +3,7 @@ import {
   isRuntimeObject as canonicalIsRuntimeObject,
 } from '../extraction/vba/runtime-objects';
 import { isExactVbaFilesystemStatementReference } from '../extraction/vba/filesystem-statements';
+import { isVbaStdlibFunction } from '../extraction/vba/stdlib-functions';
 
 /**
  * Canonical list of VBA/Access runtime objects and singletons whose
@@ -46,25 +47,12 @@ export const RUNTIME_OBJECTS: ReadonlySet<string> = CANONICAL_RUNTIME_OBJECTS;
  */
 export const isRuntimeObject = canonicalIsRuntimeObject;
 
-/** Canonical VBA and Access built-in functions that never resolve to project code. */
-const VBA_STDLIB_FUNCTIONS: ReadonlySet<string> = new Set([
-  'cstr', 'cint', 'clng', 'cdbl', 'csng', 'cbyte', 'cbool', 'cdate', 'cverr',
-  'isnull', 'isempty', 'isnumeric', 'isdate', 'isarray', 'isobject', 'ismissing',
-  'typename', 'vartype', 'len', 'lenb', 'instr', 'instrb', 'instrrev', 'lcase',
-  'ucase', 'left', 'leftb', 'right', 'rightb', 'mid', 'midb', 'replace', 'trim',
-  'ltrim', 'rtrim', 'space', 'string', 'strconv', 'asc', 'ascb', 'ascw', 'chr',
-  'chrb', 'chrw', 'format', 'format$', 'array', 'lbound', 'ubound', 'split',
-  'join', 'filter', 'abs', 'int', 'fix', 'round', 'sgn', 'sqr', 'val', 'now',
-  'date', 'time', 'dateadd', 'datediff', 'datepart', 'dateserial', 'datevalue',
-  'timeserial', 'timevalue', 'year', 'month', 'day', 'hour', 'minute', 'second',
-  'weekday', 'weekdayname', 'monthname', 'timer', 'msgbox', 'inputbox', 'shell',
-  'environ', 'command', 'createobject', 'getobject', 'rgb', 'qbcolor', 'doevents',
-  'nz', 'iif', 'fv', 'pv', 'pmt', 'rate', 'npv', 'irr', 'sln', 'syd', 'ddb', 'mirr',
-]);
-
-export function isVbaStdlibFunction(name: string | null | undefined): boolean {
-  return !!name && VBA_STDLIB_FUNCTIONS.has(name.trim().toLowerCase());
-}
+/**
+ * Canonical VBA and Access built-in functions that never resolve to project
+ * code. The list lives in the extraction-side leaf module so the form/SQL
+ * UDF scanner (issue #335) shares it; re-exported here unchanged.
+ */
+export { isVbaStdlibFunction };
 
 /**
  * Issue #188 — VBA intrinsic constants and DAO enum values reach

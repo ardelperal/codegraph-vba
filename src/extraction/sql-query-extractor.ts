@@ -18,6 +18,9 @@
  *    table references), so the data layer is queryable and table usage is
  *    traceable. Bracketed names (`[Order Details]`) are unwrapped; a table
  *    referenced multiple times in one query produces exactly one node + edge.
+ *  - one unresolved `references` ref per user-defined function called in the
+ *    SQL (`metadata.synthesizedBy = 'vba-sql-udf'`, issue #335); built-ins
+ *    and SQL aggregates are never emitted.
  *
  * Issue #203: the table-name regex and reserved-word reject list live in
  * the shared leaf module `src/extraction/sql-table-scan.ts` — the same
@@ -31,7 +34,9 @@ import {
   Edge,
   ExtractionResult,
   ExtractionError,
+  UnresolvedReference,
 } from '../types';
+import { scanUdfCallNames } from './vba/expression-udf-scan';
 import { generateNodeId } from './tree-sitter-helpers';
 import {
   scanSqlTables,
@@ -46,6 +51,7 @@ export class SqlQueryExtractor {
   private nodes: Node[] = [];
   private edges: Edge[] = [];
   private errors: ExtractionError[] = [];
+  private unresolvedReferences: UnresolvedReference[] = [];
 
   constructor(filePath: string, source: string) {
     this.filePath = filePath;
@@ -75,6 +81,7 @@ export class SqlQueryExtractor {
 
       this.sweepTables(queryId);
       this.sweepExternalBackends(queryId);
+      this.sweepUdfCalls(queryId);
     } catch (error) {
       this.errors.push({
         message: `SQL query extraction error: ${error instanceof Error ? error.message : String(error)}`,
@@ -87,7 +94,7 @@ export class SqlQueryExtractor {
     return {
       nodes: this.nodes,
       edges: this.edges,
-      unresolvedReferences: [],
+      unresolvedReferences: this.unresolvedReferences,
       errors: this.errors,
       durationMs: Date.now() - startTime,
     };
@@ -153,6 +160,28 @@ export class SqlQueryExtractor {
         metadata: { synthesizedBy: 'sql-query-table' },
         line: 1,
         column: 0,
+      });
+    }
+  }
+
+  /**
+   * Issue #335 G3 — a saved query can call user-defined VBA functions
+   * (`SELECT MiFunc(ID) FROM T`). Emit one `references` ref per candidate
+   * name; SQL aggregates and VBA built-ins are filtered by the scanner, and
+   * the resolver binds the rest to a unique public `.bas` procedure or to
+   * nothing.
+   */
+  private sweepUdfCalls(queryId: string): void {
+    for (const name of scanUdfCallNames(this.source)) {
+      this.unresolvedReferences.push({
+        fromNodeId: queryId,
+        referenceName: name,
+        referenceKind: 'references',
+        line: 1,
+        column: 0,
+        filePath: this.filePath,
+        language: 'sql',
+        metadata: { synthesizedBy: 'vba-sql-udf', property: 'SQL' },
       });
     }
   }

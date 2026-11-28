@@ -53,6 +53,14 @@ import {
   buildExternalBackendNode,
   EXTERNAL_BACKEND_SYNTHESIZED_BY,
 } from './sql-table-scan';
+import { scanUdfCallNames } from './vba/expression-udf-scan';
+
+interface FormProperty {
+  value: string;
+  line: number;
+  /** Property name as written in the export (e.g. `ControlSource`). */
+  name: string;
+}
 
 interface FormBlockFrame {
   controlType: string;
@@ -61,7 +69,7 @@ interface FormBlockFrame {
   name: string;
   nameLine: number;
   section?: string;
-  properties: Map<string, { value: string; line: number }>;
+  properties: Map<string, FormProperty>;
 }
 
 export class VbaFormExtractor {
@@ -358,6 +366,7 @@ export class VbaFormExtractor {
         i++;
       }
       const value = VbaFormExtractor.decodePropertyValue(rawValue);
+      const propertyName = property[1] ?? key;
       const frame = stack[stack.length - 1];
       if (!frame) {
         if (key === 'recordsource') {
@@ -375,11 +384,14 @@ export class VbaFormExtractor {
             'vba-row-source',
           );
         }
-        this.emitExpressionHandler(formLayoutNodeId, key, value, lineNum);
+        this.emitExpressionHandlers(
+          formLayoutNodeId,
+          new Map([[key, { value, line: lineNum, name: propertyName }]]),
+        );
         continue;
       }
 
-      frame.properties.set(key, { value, line: lineNum });
+      frame.properties.set(key, { value, line: lineNum, name: propertyName });
       if (key === 'name') {
         frame.name = value;
         frame.nameLine = lineNum;
@@ -559,33 +571,133 @@ export class VbaFormExtractor {
 
   private emitExpressionHandlers(
     wiringSiteNodeId: string,
-    properties: ReadonlyMap<string, { value: string; line: number }>,
+    properties: ReadonlyMap<string, FormProperty>,
   ): void {
+    const valueList =
+      properties.get('rowsourcetype')?.value.toLowerCase() === 'value list';
     for (const [propertyName, property] of properties) {
       this.emitExpressionHandler(
         wiringSiteNodeId,
         propertyName,
-        property.value,
-        property.line,
+        property,
       );
+      this.emitDataUdfReferences(wiringSiteNodeId, propertyName, property, valueList);
+    }
+  }
+
+  /**
+   * Issue #335 G3 — data properties whose value is an expression or SQL can
+   * call user-defined functions. Emit one `references` ref per candidate
+   * name from the control/layout; the resolver binds it to a unique
+   * user-defined procedure or to nothing.
+   *  - `ControlSource` only when it is an `=` expression (else a field name);
+   *  - `DefaultValue` / `ValidationRule` are always expressions;
+   *  - `RowSource` / `RecordSource` SQL (a Value List is a literal list).
+   */
+  private emitDataUdfReferences(
+    sourceNodeId: string,
+    propertyKey: string,
+    property: FormProperty,
+    valueList: boolean,
+  ): void {
+    let text: string;
+    let synthesizedBy: string;
+    const value = property.value.trim();
+    switch (propertyKey) {
+      case 'controlsource':
+        if (!value.startsWith('=')) return;
+        text = value.slice(1);
+        synthesizedBy = 'vba-expression-udf';
+        break;
+      case 'defaultvalue':
+      case 'validationrule':
+        text = value.replace(/^=/, '');
+        synthesizedBy = 'vba-expression-udf';
+        break;
+      case 'rowsource':
+        if (valueList) return;
+        text = value.replace(/""/g, '"');
+        synthesizedBy = 'vba-sql-udf';
+        break;
+      case 'recordsource':
+        text = value.replace(/""/g, '"');
+        synthesizedBy = 'vba-sql-udf';
+        break;
+      default:
+        return;
+    }
+    for (const name of scanUdfCallNames(text)) {
+      this.unresolvedReferences.push({
+        fromNodeId: sourceNodeId,
+        referenceName: name,
+        referenceKind: 'references',
+        line: property.line,
+        column: 0,
+        filePath: this.filePath,
+        language: 'vba',
+        metadata: { synthesizedBy, property: property.name },
+      });
     }
   }
 
   private emitExpressionHandler(
     wiringSiteNodeId: string,
     propertyName: string,
-    rawValue: string,
-    lineNum: number,
+    property: FormProperty,
   ): void {
     const eventName = ACCESS_EVENT_PROPERTIES.get(propertyName.toLowerCase());
     if (!eventName) return;
+    const lineNum = property.line;
 
     // `[Event Procedure]` is handled by the existing code-behind naming path.
     // Bare values name Access macros, which are not graph nodes; silent beats
     // inventing a function edge for either form.
-    const expression = rawValue.trim();
+    const expression = property.value.trim();
+    if (!expression.startsWith('=')) return;
+    const handler = this.wholeValueHandlerName(expression);
+    if (handler) {
+      this.unresolvedReferences.push({
+        fromNodeId: wiringSiteNodeId,
+        referenceName: handler,
+        referenceKind: 'event-handler',
+        line: lineNum,
+        column: 0,
+        filePath: this.filePath,
+        language: 'vba',
+        metadata: {
+          eventName,
+          synthesizedBy: 'vba-expression-handler',
+        },
+      });
+    }
+
+    // Issue #335 G3: nested or combined expressions (`=Nz(F(x),0)`,
+    // `=F(a) & "x"`) call user functions too. Same kind and direction as
+    // the whole-value handler, with its own tag so the whole-value contract
+    // (and its resolution) stays unchanged.
+    for (const name of scanUdfCallNames(expression.slice(1))) {
+      if (handler && name.toLowerCase() === handler.toLowerCase()) continue;
+      this.unresolvedReferences.push({
+        fromNodeId: wiringSiteNodeId,
+        referenceName: name,
+        referenceKind: 'event-handler',
+        line: lineNum,
+        column: 0,
+        filePath: this.filePath,
+        language: 'vba',
+        metadata: {
+          eventName,
+          synthesizedBy: 'vba-expression-udf',
+          property: property.name,
+        },
+      });
+    }
+  }
+
+  /** The function name when the whole event value is `=Func(...)`, else null. */
+  private wholeValueHandlerName(expression: string): string | null {
     const match = /^=\s*([\p{L}_][\p{L}\p{N}_]*)\s*\(/u.exec(expression);
-    if (!match) return;
+    if (!match) return null;
     let depth = 0;
     let quoted = false;
     let completeAt = -1;
@@ -596,21 +708,8 @@ export class VbaFormExtractor {
       if (char === '(') depth++;
       if (char === ')' && --depth === 0) { completeAt = i; break; }
     }
-    if (completeAt < 0 || expression.slice(completeAt + 1).trim() !== '') return;
-
-    this.unresolvedReferences.push({
-      fromNodeId: wiringSiteNodeId,
-      referenceName: match[1]!,
-      referenceKind: 'event-handler',
-      line: lineNum,
-      column: 0,
-      filePath: this.filePath,
-      language: 'vba',
-      metadata: {
-        eventName,
-        synthesizedBy: 'vba-expression-handler',
-      },
-    });
+    if (completeAt < 0 || expression.slice(completeAt + 1).trim() !== '') return null;
+    return match[1]!;
   }
 
   private emitSourceObjectReference(

@@ -9,6 +9,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+
+## [3.0.0] - 2026-11-28
+
 ### Breaking Changes
 
 - `codegraph-vba upgrade` no longer rewrites agent instruction files, MCP entries or the Claude prompt hook by default. Add `--refresh-agents` to refresh them. (#332)
@@ -20,7 +23,6 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixes
 
 - `install` no longer adds a CodeGraph block to an agent instruction file that gentle-ai manages, and reports that file as skipped. A CodeGraph block left in such a file by an earlier install stays there; remove it by hand. (#332)
-
 
 ## [2.3.0] - 2026-11-28
 
@@ -309,3 +311,4 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 [2.1.1]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.1.1
 [2.2.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.2.0
 [2.3.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.3.0
+[3.0.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v3.0.0

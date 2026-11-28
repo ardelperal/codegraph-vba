@@ -292,6 +292,11 @@ export interface UpgradeOptions {
   check?: boolean;
   /** Reinstall even if already on the resolved version. */
   force?: boolean;
+  /**
+   * Opt in to refreshing agent instruction files, MCP entries and the Claude
+   * prompt hook (issue #332). Off by default: gentle-ai usually manages them.
+   */
+  refreshAgents?: boolean;
 }
 
 /** Injectable side-effects so the orchestrator stays unit-testable. */
@@ -366,6 +371,12 @@ export async function runUpgrade(opts: UpgradeOptions, deps: UpgradeDeps): Promi
   let updateAvailable = isUpdateAvailable(currentVersion, latest);
 
   if (method.kind === 'source') {
+    // Agent surfaces are refreshed only for a global install; a source
+    // checkout runs its own dist/, so say the flag was not applied instead
+    // of dropping it silently (issue #332).
+    if (opts.refreshAgents) {
+      deps.log(c.dim('--refresh-agents was not applied: a source checkout is not a global install. Run `node dist/bin/codegraph.js install --refresh` from the checkout to refresh agent surfaces.'));
+    }
     try {
       const git = deps.platform === 'win32' ? 'git.exe' : 'git';
       const { execFileSync } = await import('child_process');
@@ -400,12 +411,36 @@ export async function runUpgrade(opts: UpgradeOptions, deps: UpgradeDeps): Promi
     } else {
       deps.log(c.green(`You’re on the latest version (${currentDisplay}).`));
     }
+    if (opts.refreshAgents) {
+      deps.log(c.dim('--refresh-agents was not applied: --check only reports. Run `codegraph-vba upgrade --refresh-agents` to refresh agent surfaces.'));
+    }
     return 0;
   }
 
   if (!updateAvailable && !opts.force && !opts.version) {
     deps.log(c.green(`Already up to date (${currentDisplay}).`));
-    deps.log(c.dim('Use `--force` to reinstall, or `codegraph-vba upgrade <version>` to change versions.'));
+    if (!opts.refreshAgents) {
+      deps.log(c.dim('Use `--force` to reinstall, or `codegraph-vba upgrade <version>` to change versions.'));
+      return 0;
+    }
+    // The user explicitly asked for the agent-surface refresh: run it even
+    // though no binary update is needed, instead of silently dropping it.
+    if (method.kind === 'npx') {
+      logNpxRefreshNotice(deps);
+      return 0;
+    }
+    // A source checkout already said the flag was not applied (above); it is
+    // not a global install, so there is nothing to refresh here either.
+    if (method.kind === 'source') return 0;
+    deps.log(c.dim('Refreshing agent surfaces as requested by --refresh-agents…'));
+    let probe: VersionProbe = 'inconclusive';
+    try {
+      // Quiet probe: only gates the refresh against a stale shadowing install.
+      probe = probeResolvedVersion(latest, deps);
+    } catch {
+      /* an inconclusive probe must not fail the refresh */
+    }
+    await refreshAgentSurfaces(deps, probe);
     return 0;
   }
 
@@ -430,6 +465,7 @@ export async function runUpgrade(opts: UpgradeOptions, deps: UpgradeDeps): Promi
     case 'npx':
       deps.log(c.green('npx always runs the latest version on demand — nothing to upgrade.'));
       deps.log(c.dim(`Force a fresh fetch with: npx ${NPM_PACKAGE}@latest`));
+      if (opts.refreshAgents) logNpxRefreshNotice(deps);
       return 0;
     case 'source': {
       deps.warn(`Running from a source checkout at ${method.root}.`);
@@ -485,12 +521,11 @@ export async function runUpgrade(opts: UpgradeOptions, deps: UpgradeDeps): Promi
       return 1;
   }
 
-  // After a successful update, ensure the front-load prompt hook is wired for an
-  // already-configured global Claude install — so existing users pick it up on
-  // upgrade, not only on a fresh `install` (the hook config is version-agnostic,
-  // so the still-running old binary can write it safely). Idempotent + gated on
-  // an existing Claude config, and skipped entirely by the kill-switch. Never
-  // fatal to the upgrade.
+  // After a successful update, agent surfaces (instruction files, MCP entries,
+  // the Claude prompt hook) are left alone unless the user opted in with
+  // --refresh-agents (issue #332). Under the opt-in, the hook is wired for an
+  // already-configured global Claude install and `codegraph install --refresh`
+  // runs; the CODEGRAPH_NO_* kill-switches still narrow it. Never fatal.
   if (code === 0) {
     let probe: VersionProbe = 'inconclusive';
     try {
@@ -498,26 +533,47 @@ export async function runUpgrade(opts: UpgradeOptions, deps: UpgradeDeps): Promi
     } catch {
       /* an inconclusive probe must not fail the upgrade */
     }
-    try {
-      await selfHealPromptHook(deps);
-    } catch {
-      /* a hook-wiring hiccup must not fail the upgrade */
-    }
-    // The refresh executes whatever `codegraph` PATH resolves. If the probe
-    // just proved that's a stale shadowed install, spawning it would rewrite
-    // the agent surfaces with the very templates the refresh exists to heal —
-    // skip, and point at the manual command for after the PATH is fixed.
-    if (probe !== 'mismatch') {
-      try {
-        selfHealInstalledSurfaces(deps);
-      } catch {
-        /* a refresh hiccup must not fail the upgrade */
-      }
+    if (!opts.refreshAgents) {
+      deps.log(c.dim('Not touched: agent instruction files, MCP entries, Claude prompt hook. Refresh them with `codegraph-vba upgrade --refresh-agents`.'));
     } else {
-      deps.log(c.dim('Skipped refreshing agent instructions/config — run `codegraph install --refresh` once the PATH is fixed.'));
+      await refreshAgentSurfaces(deps, probe);
     }
   }
   return code;
+}
+
+/**
+ * The explicit `--refresh-agents` opt-in: wire the Claude prompt hook and run
+ * `codegraph install --refresh`. Shared by the post-update path and the
+ * already-up-to-date path. Never throws.
+ */
+async function refreshAgentSurfaces(deps: UpgradeDeps, probe: VersionProbe): Promise<void> {
+  try {
+    await selfHealPromptHook(deps);
+  } catch {
+    /* a hook-wiring hiccup must not fail the upgrade */
+  }
+  // The refresh executes whatever `codegraph` PATH resolves. If the probe
+  // proved that's a stale shadowed install, spawning it would rewrite the
+  // agent surfaces with the very templates the refresh exists to heal —
+  // skip, and point at the manual command for after the PATH is fixed.
+  if (probe !== 'mismatch') {
+    try {
+      selfHealInstalledSurfaces(deps);
+    } catch {
+      /* a refresh hiccup must not fail the upgrade */
+    }
+  } else {
+    deps.log(c.dim('Skipped refreshing agent instructions/config — run `codegraph install --refresh` once the PATH is fixed.'));
+  }
+}
+
+/**
+ * npx runs a temporary copy, so there is no installed `codegraph` whose agent
+ * surfaces could be refreshed against. Say so instead of dropping the flag.
+ */
+function logNpxRefreshNotice(deps: UpgradeDeps): void {
+  deps.log(c.dim('--refresh-agents was not applied: it needs a global install (npx runs a temporary copy). Install globally, then run `codegraph-vba upgrade --refresh-agents`.'));
 }
 
 type VersionProbe = 'match' | 'mismatch' | 'inconclusive';
@@ -546,6 +602,18 @@ export function verifyResolvedVersion(latest: string, deps: UpgradeDeps): Versio
 }
 
 /**
+ * The version probe that gates the agent-surface refresh, shared by the
+ * post-update and already-up-to-date paths. A project-local npm install isn't
+ * served by PATH's `codegraph` (that would be some other install), so a probe
+ * there could only false-alarm: report it as inconclusive.
+ */
+function probeResolvedVersion(latest: string, deps: UpgradeDeps): VersionProbe {
+  const { method } = deps;
+  if (method.kind === 'npm' && method.scope === 'local') return 'inconclusive';
+  return verifyResolvedVersion(latest, deps);
+}
+
+/**
  * Log the outcome of the post-upgrade version probe. On a match the user
  * knows the current terminal is already serving the new version; on a
  * mismatch they get told exactly which stale install is hijacking their PATH
@@ -556,11 +624,9 @@ export function verifyResolvedVersion(latest: string, deps: UpgradeDeps): Versio
  * (which spawns the PATH-resolved binary) on it.
  */
 function reportResolvedVersion(latest: string, deps: UpgradeDeps): VersionProbe {
-  const { method } = deps;
-  // A project-local npm install isn't served by PATH's `codegraph` (that
-  // would be some other install) — a probe could only false-alarm.
-  if (method.kind === 'npm' && method.scope === 'local') return 'inconclusive';
-  const probe = verifyResolvedVersion(latest, deps);
+  const probe = probeResolvedVersion(latest, deps);
+  // probeResolvedVersion skips a project-local npm install; stay silent there.
+  if (deps.method.kind === 'npm' && deps.method.scope === 'local') return probe;
   switch (probe) {
     case 'match':
       deps.log(c.green(`✓ \`codegraph\` on your PATH now reports ${latest} — this terminal is already using it.`));
@@ -606,8 +672,9 @@ function selfHealInstalledSurfaces(deps: UpgradeDeps): void {
 }
 
 /**
- * Wire the Claude `UserPromptSubmit` front-load hook on upgrade for an
- * already-configured global Claude install. No-op when Claude isn't configured,
+ * Wire the Claude `UserPromptSubmit` front-load hook for an already-configured
+ * global Claude install. Runs only under the explicit `upgrade
+ * --refresh-agents` opt-in (issue #332). No-op when Claude isn't configured,
  * when the hook is already present, or when the kill-switch is set.
  */
 async function selfHealPromptHook(deps: UpgradeDeps): Promise<void> {
@@ -617,7 +684,7 @@ async function selfHealPromptHook(deps: UpgradeDeps): Promise<void> {
   const res = writePromptHookEntry('global');
   if (res.action === 'created' || res.action === 'updated') {
     deps.log(
-      c.dim('Enabled the CodeGraph-VBA front-load hook for Claude Code (structural prompts). Disable any time: CODEGRAPH_NO_PROMPT_HOOK=1'),
+      c.dim('Enabled the CodeGraph-VBA front-load hook for Claude Code (structural prompts), as requested by --refresh-agents. Disable any time: CODEGRAPH_NO_PROMPT_HOOK=1'),
     );
   }
 }

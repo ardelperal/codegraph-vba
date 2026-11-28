@@ -15,6 +15,7 @@ import {
   CODEGRAPH_SECTION_START,
   CODEGRAPH_SECTION_END,
 } from '../instructions-template';
+import type { SkipReason } from './types';
 
 /**
  * The MCP-server config block codegraph injects. Same shape across
@@ -177,6 +178,13 @@ export function replaceOrAppendMarkedSection(
 }
 
 /**
+ * Prefix shared by EVERY gentle-ai-managed block (`<!-- gentle-ai:<id> -->`),
+ * not just its CodeGraph guidance. A file holding any such block is treated
+ * as gentle-ai-managed, so install leaves it alone (issue #332).
+ */
+export const GENTLE_AI_MANAGED_BLOCK_PREFIX = '<!-- gentle-ai:';
+
+/**
  * Upsert the CodeGraph instructions block into an agent instructions
  * file (CLAUDE.md / AGENTS.md / GEMINI.md). The one write shared by
  * every target: self-heals a stale pre-#529 long block (markers match →
@@ -186,7 +194,14 @@ export function replaceOrAppendMarkedSection(
  * block exists (#704: subagents + non-MCP harnesses never see the MCP
  * initialize instructions).
  */
-export function upsertInstructionsEntry(file: string): { path: string; action: 'created' | 'updated' | 'unchanged' } {
+export function upsertInstructionsEntry(
+  file: string,
+): { path: string; action: 'created' | 'updated' | 'unchanged' } | { path: string; action: 'skipped'; reason: SkipReason } {
+  // gentle-ai manages a file holding any gentle-ai block (issue #332); a
+  // second CODEGRAPH block there would contradict its guidance.
+  if (fs.existsSync(file) && fs.readFileSync(file, 'utf-8').includes(GENTLE_AI_MANAGED_BLOCK_PREFIX)) {
+    return { path: file, action: 'skipped', reason: 'gentle-ai' };
+  }
   const action = replaceOrAppendMarkedSection(
     file,
     CODEGRAPH_INSTRUCTIONS_BLOCK,

@@ -246,6 +246,13 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
     for (const file of result.files) {
       if (file.action === 'created') sawCreated = true;
       if (file.action === 'updated') sawUpdated = true;
+      if (file.action === 'skipped') {
+        // Issue #332: the file was left byte-identical, so say why instead of
+        // reporting "Updated". The reason comes from the target, never assumed.
+        const why = file.reason === 'gentle-ai' ? ' (managed by gentle-ai)' : '';
+        clack.log.info(`${target.displayName}: skipped ${tildify(file.path)}${why}`);
+        continue;
+      }
       const verb = file.action === 'unchanged'
         ? 'Unchanged'
         : file.action === 'created' ? 'Created'
@@ -383,6 +390,11 @@ export interface RefreshReport {
   status: RefreshStatus;
   /** Absolute paths created, updated, or removed by the refresh. */
   changedPaths: string[];
+  /**
+   * Absolute paths left alone because gentle-ai manages them (issue #332):
+   * only `skipped` entries whose reason is `gentle-ai`.
+   */
+  skippedPaths: string[];
 }
 
 /**
@@ -411,19 +423,23 @@ export function refreshTargets(
   return targets.map((target) => {
     const base = { id: target.id, displayName: target.displayName, location };
     if (!target.supportsLocation(location)) {
-      return { ...base, status: 'unsupported' as const, changedPaths: [] };
+      return { ...base, status: 'unsupported' as const, changedPaths: [], skippedPaths: [] };
     }
     if (!target.detect(location).alreadyConfigured) {
-      return { ...base, status: 'not-configured' as const, changedPaths: [] };
+      return { ...base, status: 'not-configured' as const, changedPaths: [], skippedPaths: [] };
     }
     const result = target.install(location, { autoAllow: false, promptHook: undefined });
     const changedPaths = result.files
       .filter((f) => f.action === 'created' || f.action === 'updated' || f.action === 'removed')
       .map((f) => f.path);
+    const skippedPaths = result.files
+      .filter((f) => f.action === 'skipped' && f.reason === 'gentle-ai')
+      .map((f) => f.path);
     return {
       ...base,
       status: changedPaths.length > 0 ? ('refreshed' as const) : ('unchanged' as const),
       changedPaths,
+      skippedPaths,
     };
   });
 }

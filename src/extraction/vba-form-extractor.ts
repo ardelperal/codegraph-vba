@@ -268,9 +268,33 @@ export class VbaFormExtractor {
   private static readonly PROPERTY_BLOCK_BEGIN_RE =
     /^\s*\p{L}[\p{L}\p{N}_]*\s*=\s*Begin\s*$/iu;
 
-  /** Quoted SaveAsText property captured inside the current block frame. */
+  /**
+   * Quoted SaveAsText property captured inside the current block frame.
+   * The body accepts `""` and backslash escapes (`\"`, `\015`) so an
+   * escaped quote never ends the value early (issue #335).
+   */
   private static readonly QUOTED_PROPERTY_RE =
-    /^\s*(\p{L}[\p{L}\p{N}_]*)\s*=\s*"((?:[^"]|"")*)"/u;
+    /^\s*(\p{L}[\p{L}\p{N}_]*)\s*=\s*"((?:[^"\\]|""|\\.)*)"/u;
+
+  /**
+   * Issue #335: SaveAsText wraps a long value in ~80-char quoted chunks, one
+   * per following line. A continuation line holds ONLY a quoted chunk.
+   */
+  private static readonly CONTINUATION_CHUNK_RE =
+    /^\s*"((?:[^"\\]|""|\\.)*)"\s*$/;
+
+  /**
+   * Decode a joined SaveAsText value: VBA doubled quotes (`""`), escaped
+   * quotes (`\"`), escaped backslashes (`\\` → `\`) and octal escapes
+   * (`\015\012` → CRLF, `\ooo` → char). One left-to-right pass, so a decoded
+   * character is never decoded again and `\\100` is never read as octal.
+   */
+  private static decodePropertyValue(raw: string): string {
+    return raw.replace(/""|\\\\|\\"|\\([0-7]{3})/g, (token: string, octal?: string) => {
+      if (octal) return String.fromCharCode(parseInt(octal, 8));
+      return token === '\\\\' ? '\\' : '"';
+    });
+  }
 
   private walkBlocks(src: string, formLayoutNodeId: string): void {
     const lines = src.split('\n');
@@ -320,7 +344,20 @@ export class VbaFormExtractor {
       const property = VbaFormExtractor.QUOTED_PROPERTY_RE.exec(line);
       if (!property) continue;
       const key = (property[1] ?? '').toLowerCase();
-      const value = (property[2] ?? '').replace(/""/g, '"');
+      // Issue #335: join every following quoted-chunk line with plain
+      // concatenation (chunks split tokens mid-word), then decode escapes,
+      // so every consumer sees the whole value. The value keeps the
+      // property's first line as its line.
+      let rawValue = property[2] ?? '';
+      while (i + 1 < lines.length) {
+        const chunk = VbaFormExtractor.CONTINUATION_CHUNK_RE.exec(
+          lines[i + 1] ?? '',
+        );
+        if (!chunk) break;
+        rawValue += chunk[1] ?? '';
+        i++;
+      }
+      const value = VbaFormExtractor.decodePropertyValue(rawValue);
       const frame = stack[stack.length - 1];
       if (!frame) {
         if (key === 'recordsource') {

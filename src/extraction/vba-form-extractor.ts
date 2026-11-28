@@ -45,7 +45,6 @@ import {
   UnresolvedReference,
 } from '../types';
 import { generateNodeId } from './tree-sitter-helpers';
-import { stripVbaComments } from './vba-preprocess';
 import { ACCESS_EVENT_PROPERTIES } from './vba/events';
 import {
   scanSqlTables,
@@ -53,6 +52,14 @@ import {
   buildExternalBackendNode,
   EXTERNAL_BACKEND_SYNTHESIZED_BY,
 } from './sql-table-scan';
+import { scanUdfCallNames } from './vba/expression-udf-scan';
+
+interface FormProperty {
+  value: string;
+  line: number;
+  /** Property name as written in the export (e.g. `ControlSource`). */
+  name: string;
+}
 
 interface FormBlockFrame {
   controlType: string;
@@ -61,7 +68,7 @@ interface FormBlockFrame {
   name: string;
   nameLine: number;
   section?: string;
-  properties: Map<string, { value: string; line: number }>;
+  properties: Map<string, FormProperty>;
 }
 
 export class VbaFormExtractor {
@@ -104,11 +111,14 @@ export class VbaFormExtractor {
       // File node (always present so the watcher tracks the file).
       this.nodes.push(this.createFileNode());
 
-      // Strip VBA comments — comments can contain literal `Sub`/`Function`
-      // text that we don't want to misinterpret. Note: we deliberately do
-      // NOT run joinLineContinuations here — `.form.txt` files don't have
-      // VBA-style line continuations.
-      const cleaned = stripVbaComments(this.source);
+      // Issue #335 (B2/B3): only the SaveAsText layout is walked, and it is
+      // walked raw. Everything from the `CodeBehindForm` marker on is the
+      // form's code, owned by the sibling `.cls`; nothing in it may reach the
+      // graph from here. The layout itself has no VBA comments, and running
+      // the VBA comment stripper over it cut values at a `'` that follows a
+      // SaveAsText `\"` escape (`Tipo=\"D'Angelo\"`), because VBA quote
+      // parity does not know that escape.
+      const layout = VbaFormExtractor.layoutSection(this.source);
 
       // Resolve VB_Name attribute (first non-empty line).
       const vbName = this.detectVbName(this.source);
@@ -143,7 +153,7 @@ export class VbaFormExtractor {
 
       // A SaveAsText document is a recursive Begin/End block tree. Walk it
       // once so names, bindings, and section membership share one scope model.
-      this.walkBlocks(cleaned, formLayoutNode.id);
+      this.walkBlocks(layout, formLayoutNode.id);
     } catch (error) {
       this.errors.push({
         message: `VBA form extraction error: ${error instanceof Error ? error.message : String(error)}`,
@@ -268,9 +278,48 @@ export class VbaFormExtractor {
   private static readonly PROPERTY_BLOCK_BEGIN_RE =
     /^\s*\p{L}[\p{L}\p{N}_]*\s*=\s*Begin\s*$/iu;
 
-  /** Quoted SaveAsText property captured inside the current block frame. */
+  /**
+   * Quoted SaveAsText property captured inside the current block frame.
+   * The body accepts `""` and backslash escapes (`\"`, `\015`) so an
+   * escaped quote never ends the value early (issue #335).
+   */
   private static readonly QUOTED_PROPERTY_RE =
-    /^\s*(\p{L}[\p{L}\p{N}_]*)\s*=\s*"((?:[^"]|"")*)"/u;
+    /^\s*(\p{L}[\p{L}\p{N}_]*)\s*=\s*"((?:[^"\\]|""|\\.)*)"/u;
+
+  /**
+   * Issue #335: SaveAsText wraps a long value in ~80-char quoted chunks, one
+   * per following line. A continuation line holds ONLY a quoted chunk.
+   */
+  private static readonly CONTINUATION_CHUNK_RE =
+    /^\s*"((?:[^"\\]|""|\\.)*)"\s*$/;
+
+  /**
+   * Decode a joined SaveAsText value: VBA doubled quotes (`""`), escaped
+   * quotes (`\"`), escaped backslashes (`\\` → `\`) and octal escapes
+   * (`\015\012` → CRLF, `\ooo` → char). One left-to-right pass, so a decoded
+   * character is never decoded again and `\\100` is never read as octal.
+   */
+  private static decodePropertyValue(raw: string): string {
+    return raw.replace(/""|\\\\|\\"|\\([0-7]{3})/g, (token: string, octal?: string) => {
+      if (octal) return String.fromCharCode(parseInt(octal, 8));
+      return token === '\\\\' ? '\\' : '"';
+    });
+  }
+
+  /**
+   * Issue #335 (S4): the `CodeBehindForm` line ends the layout. A `.form.txt`
+   * (and a `.report.txt`) embeds a copy of the module after it, which the
+   * sibling `.cls` owns. Lines before the marker keep their numbers.
+   */
+  private static readonly CODE_BEHIND_RE = /^\s*CodeBehind(?:Form|Report)\s*$/i;
+
+  private static layoutSection(src: string): string {
+    const lines = src.split('\n');
+    const marker = lines.findIndex((line) =>
+      VbaFormExtractor.CODE_BEHIND_RE.test(line),
+    );
+    return marker < 0 ? src : lines.slice(0, marker).join('\n');
+  }
 
   private walkBlocks(src: string, formLayoutNodeId: string): void {
     const lines = src.split('\n');
@@ -320,7 +369,21 @@ export class VbaFormExtractor {
       const property = VbaFormExtractor.QUOTED_PROPERTY_RE.exec(line);
       if (!property) continue;
       const key = (property[1] ?? '').toLowerCase();
-      const value = (property[2] ?? '').replace(/""/g, '"');
+      // Issue #335: join every following quoted-chunk line with plain
+      // concatenation (chunks split tokens mid-word), then decode escapes,
+      // so every consumer sees the whole value. The value keeps the
+      // property's first line as its line.
+      let rawValue = property[2] ?? '';
+      while (i + 1 < lines.length) {
+        const chunk = VbaFormExtractor.CONTINUATION_CHUNK_RE.exec(
+          lines[i + 1] ?? '',
+        );
+        if (!chunk) break;
+        rawValue += chunk[1] ?? '';
+        i++;
+      }
+      const value = VbaFormExtractor.decodePropertyValue(rawValue);
+      const propertyName = property[1] ?? key;
       const frame = stack[stack.length - 1];
       if (!frame) {
         if (key === 'recordsource') {
@@ -338,11 +401,14 @@ export class VbaFormExtractor {
             'vba-row-source',
           );
         }
-        this.emitExpressionHandler(formLayoutNodeId, key, value, lineNum);
+        this.emitExpressionHandlers(
+          formLayoutNodeId,
+          new Map([[key, { value, line: lineNum, name: propertyName }]]),
+        );
         continue;
       }
 
-      frame.properties.set(key, { value, line: lineNum });
+      frame.properties.set(key, { value, line: lineNum, name: propertyName });
       if (key === 'name') {
         frame.name = value;
         frame.nameLine = lineNum;
@@ -522,33 +588,137 @@ export class VbaFormExtractor {
 
   private emitExpressionHandlers(
     wiringSiteNodeId: string,
-    properties: ReadonlyMap<string, { value: string; line: number }>,
+    properties: ReadonlyMap<string, FormProperty>,
   ): void {
+    const valueList =
+      properties.get('rowsourcetype')?.value.toLowerCase() === 'value list';
     for (const [propertyName, property] of properties) {
       this.emitExpressionHandler(
         wiringSiteNodeId,
         propertyName,
-        property.value,
-        property.line,
+        property,
       );
+      this.emitDataUdfReferences(wiringSiteNodeId, propertyName, property, valueList);
+    }
+  }
+
+  /**
+   * Issue #335 G3 — data properties whose value is an expression or SQL can
+   * call user-defined functions. Emit one `references` ref per candidate
+   * name from the control/layout; the resolver binds it to a unique
+   * user-defined procedure or to nothing.
+   *  - `ControlSource` only when it is an `=` expression (else a field name);
+   *  - `DefaultValue` / `ValidationRule` are always expressions;
+   *  - `RowSource` / `RecordSource` SQL (a Value List is a literal list).
+   */
+  private emitDataUdfReferences(
+    sourceNodeId: string,
+    propertyKey: string,
+    property: FormProperty,
+    valueList: boolean,
+  ): void {
+    let text: string;
+    let synthesizedBy: string;
+    const value = property.value.trim();
+    switch (propertyKey) {
+      case 'controlsource':
+        if (!value.startsWith('=')) return;
+        text = value.slice(1);
+        synthesizedBy = 'vba-expression-udf';
+        break;
+      case 'defaultvalue':
+      case 'validationrule':
+        text = value.replace(/^=/, '');
+        synthesizedBy = 'vba-expression-udf';
+        break;
+      // Issue #335 (F1): the value is already decoded once by
+      // `decodePropertyValue`; a remaining `""` is a SQL string-literal
+      // escape, so the scan must see it as-is to skip the literal.
+      case 'rowsource':
+        if (valueList) return;
+        text = value;
+        synthesizedBy = 'vba-sql-udf';
+        break;
+      case 'recordsource':
+        text = value;
+        synthesizedBy = 'vba-sql-udf';
+        break;
+      default:
+        return;
+    }
+    const sql = synthesizedBy === 'vba-sql-udf';
+    for (const name of scanUdfCallNames(text, { sql })) {
+      this.unresolvedReferences.push({
+        fromNodeId: sourceNodeId,
+        referenceName: name,
+        referenceKind: 'references',
+        line: property.line,
+        column: 0,
+        filePath: this.filePath,
+        language: 'vba',
+        metadata: { synthesizedBy, property: property.name },
+      });
     }
   }
 
   private emitExpressionHandler(
     wiringSiteNodeId: string,
     propertyName: string,
-    rawValue: string,
-    lineNum: number,
+    property: FormProperty,
   ): void {
     const eventName = ACCESS_EVENT_PROPERTIES.get(propertyName.toLowerCase());
     if (!eventName) return;
+    const lineNum = property.line;
 
     // `[Event Procedure]` is handled by the existing code-behind naming path.
     // Bare values name Access macros, which are not graph nodes; silent beats
     // inventing a function edge for either form.
-    const expression = rawValue.trim();
+    const expression = property.value.trim();
+    if (!expression.startsWith('=')) return;
+    const handler = this.wholeValueHandlerName(expression);
+    if (handler) {
+      this.unresolvedReferences.push({
+        fromNodeId: wiringSiteNodeId,
+        referenceName: handler,
+        referenceKind: 'event-handler',
+        line: lineNum,
+        column: 0,
+        filePath: this.filePath,
+        language: 'vba',
+        metadata: {
+          eventName,
+          synthesizedBy: 'vba-expression-handler',
+        },
+      });
+    }
+
+    // Issue #335 G3: nested or combined expressions (`=Nz(F(x),0)`,
+    // `=F(a) & "x"`) call user functions too. Same kind and direction as
+    // the whole-value handler, with its own tag so the whole-value contract
+    // (and its resolution) stays unchanged.
+    for (const name of scanUdfCallNames(expression.slice(1), { sql: false })) {
+      if (handler && name.toLowerCase() === handler.toLowerCase()) continue;
+      this.unresolvedReferences.push({
+        fromNodeId: wiringSiteNodeId,
+        referenceName: name,
+        referenceKind: 'event-handler',
+        line: lineNum,
+        column: 0,
+        filePath: this.filePath,
+        language: 'vba',
+        metadata: {
+          eventName,
+          synthesizedBy: 'vba-expression-udf',
+          property: property.name,
+        },
+      });
+    }
+  }
+
+  /** The function name when the whole event value is `=Func(...)`, else null. */
+  private wholeValueHandlerName(expression: string): string | null {
     const match = /^=\s*([\p{L}_][\p{L}\p{N}_]*)\s*\(/u.exec(expression);
-    if (!match) return;
+    if (!match) return null;
     let depth = 0;
     let quoted = false;
     let completeAt = -1;
@@ -559,21 +729,8 @@ export class VbaFormExtractor {
       if (char === '(') depth++;
       if (char === ')' && --depth === 0) { completeAt = i; break; }
     }
-    if (completeAt < 0 || expression.slice(completeAt + 1).trim() !== '') return;
-
-    this.unresolvedReferences.push({
-      fromNodeId: wiringSiteNodeId,
-      referenceName: match[1]!,
-      referenceKind: 'event-handler',
-      line: lineNum,
-      column: 0,
-      filePath: this.filePath,
-      language: 'vba',
-      metadata: {
-        eventName,
-        synthesizedBy: 'vba-expression-handler',
-      },
-    });
+    if (completeAt < 0 || expression.slice(completeAt + 1).trim() !== '') return null;
+    return match[1]!;
   }
 
   private emitSourceObjectReference(
@@ -768,10 +925,8 @@ export class VbaFormExtractor {
    * — the resolver handles the dual-match against `query` and `class`
    * nodes at lookup time.
    *
-   * Doubled-quote escapes (`""`) are unwarapped before classification;
-   * the regex capture already includes them as part of the value, so a
-   * single `.replace(/""/g, '"')` collapses them — same technique the
-   * `extractStringLiterals` helper uses for its emitted `text` field.
+   * The value arrives decoded once by `decodePropertyValue` (issue #335
+   * F1): a `""` still present is a SQL string-literal escape and is kept.
    *
    * Issue #203: `scanSqlTables` also drops SQL reserved-word captures
    * (`WHERE`, `ORDER`, `SET`, …) so a malformed SQL string never
@@ -779,14 +934,11 @@ export class VbaFormExtractor {
    */
   private emitBinding(
     sourceNodeId: string,
-    rawValue: string,
+    value: string,
     lineNum: number,
     synthesizedBy: string,
   ): void {
-    if (!rawValue) return;
-    // Unwrap VBA doubled-quote escapes so a literal `""` inside the
-    // value becomes a single `"` before we classify and parse.
-    const value = rawValue.replace(/""/g, '"');
+    if (!value) return;
     if (this.isLikelySql(value)) {
       const seen = new Set<string>();
       for (const row of scanSqlTables(value)) {

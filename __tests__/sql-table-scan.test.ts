@@ -251,3 +251,119 @@ describe('scanSqlTables — empty / malformed input', () => {
     expect(scanSqlTables('   ')).toEqual([]);
   });
 });
+describe('scanSqlTables — table after an opening parenthesis (Issue #335 G2)', () => {
+  const tables = (sql: string) => scanSqlTables(sql).map((r) => r.table);
+
+  it('captures every table of an Access nested join `FROM ((A INNER JOIN B ON …) INNER JOIN C ON …)`', () => {
+    const rows = scanSqlTables(
+      'SELECT * FROM ((A INNER JOIN B ON A.x = B.x) INNER JOIN C ON B.y = C.y)',
+    );
+    expect(rows).toEqual([
+      { table: 'A', clause: 'FROM', access: 'read' },
+      { table: 'B', clause: 'JOIN', access: 'read' },
+      { table: 'C', clause: 'JOIN', access: 'read' },
+    ]);
+  });
+
+  it('captures the table after a single `FROM (` (the AGEDYS RowSource shape)', () => {
+    expect(
+      tables(
+        'SELECT TbProyectos.CODPROYECTOS FROM (TbFacturasPrincipal INNER JOIN TbNPedido ON TbFacturasPrincipal.NPedido = TbNPedido.NPEDIDO) INNER JOIN TbProyectos ON TbNPedido.CODPPD = TbProyectos.CODPROYECTOS',
+      ),
+    ).toEqual(['TbFacturasPrincipal', 'TbNPedido', 'TbProyectos']);
+  });
+
+  it('captures the table after `JOIN (`', () => {
+    expect(
+      tables('SELECT * FROM A INNER JOIN (B INNER JOIN C ON B.y = C.y) ON A.x = B.x'),
+    ).toEqual(['A', 'B', 'C']);
+  });
+
+  it('tolerates whitespace inside the parenthesis: `FROM ( A` and `FROM ( ( A`', () => {
+    expect(tables('SELECT * FROM ( A INNER JOIN B ON A.x = B.x)')).toEqual(['A', 'B']);
+    expect(
+      tables('SELECT * FROM ( ( A INNER JOIN B ON A.x = B.x ) INNER JOIN C ON B.y = C.y )'),
+    ).toEqual(['A', 'B', 'C']);
+  });
+
+  it('captures a bracketed table after `FROM ((`', () => {
+    expect(
+      tables('SELECT * FROM (([Order Details] INNER JOIN B ON 1=1) INNER JOIN C ON 1=1)'),
+    ).toEqual(['Order Details', 'B', 'C']);
+  });
+
+  it('a subquery `FROM (SELECT x FROM TbInner) AS q` yields TbInner and no SELECT/q table', () => {
+    expect(scanSqlTables('SELECT q.x FROM (SELECT x FROM TbInner) AS q')).toEqual([
+      { table: 'TbInner', clause: 'FROM', access: 'read' },
+    ]);
+  });
+
+  it('a subquery after `JOIN (` yields only its inner table', () => {
+    expect(
+      tables('SELECT * FROM A INNER JOIN (SELECT y FROM TbInner) AS q ON A.x = q.y'),
+    ).toEqual(['A', 'TbInner']);
+  });
+
+  it('a keyword glued to the identifier is still not a clause (`FROMA` is not `FROM A`)', () => {
+    expect(scanSqlTables('SELECT FROMA, JOINB FROM tblReal')).toEqual([
+      { table: 'tblReal', clause: 'FROM', access: 'read' },
+    ]);
+  });
+
+  it('keeps the DELETE write classification through a parenthesized join', () => {
+    // Issue #335 B1: was `DELETE FROM (tblOld)` -> tblOld. A table reached
+    // through `(` now needs a join group, so the join form pins the write.
+    expect(
+      scanSqlTables('DELETE FROM (tblOld INNER JOIN tblK ON tblOld.k = tblK.k)'),
+    ).toEqual([
+      { table: 'tblOld', clause: 'FROM', access: 'write' },
+      { table: 'tblK', clause: 'JOIN', access: 'read' },
+    ]);
+  });
+});
+
+describe('scanSqlTables — a `(`-reached name must open a join group (Issue #335 B1)', () => {
+  const tables = (sql: string) => scanSqlTables(sql).map((r) => r.table);
+
+  it('never reads an INSERT column list as a table', () => {
+    expect(scanSqlTables('INSERT INTO ? (a, b) VALUES (1, 2)')).toEqual([]);
+    expect(scanSqlTables('INSERT INTO  (e, f) SELECT x FROM TbSrc3')).toEqual([
+      { table: 'TbSrc3', clause: 'FROM', access: 'read' },
+    ]);
+    // Even a join-looking tail after `INTO (` never makes its first name a table.
+    expect(tables('INSERT INTO (a INNER JOIN b ON 1=1)')).not.toContain('a');
+  });
+
+  it('the plain INSERT INTO target is unchanged', () => {
+    expect(scanSqlTables('INSERT INTO TbDest (a, b) VALUES (1, 2)')).toEqual([
+      { table: 'TbDest', clause: 'INTO', access: 'write' },
+    ]);
+  });
+
+  it('a dynamic `FROM " & t & " (g)` tail creates no table', () => {
+    expect(tables('SELECT x FROM  (g)')).toEqual([]);
+    expect(tables('SELECT x FROM ? (g)')).toEqual([]);
+  });
+
+  it('a single-table `FROM (TbA)` with no join yields no row', () => {
+    // Issue #335 B1: documented loss. Access never writes a lone table in
+    // parentheses, and accepting it would accept every column list too.
+    expect(tables('SELECT * FROM (TbA)')).toEqual([]);
+  });
+
+  it('accepts an alias before the JOIN keyword, and every JOIN form', () => {
+    expect(tables('SELECT * FROM (TbA AS a INNER JOIN TbB ON a.x = TbB.x)')).toEqual(['TbA', 'TbB']);
+    expect(tables('SELECT * FROM (TbA a LEFT OUTER JOIN TbB ON a.x = TbB.x)')).toEqual(['TbA', 'TbB']);
+    expect(tables('SELECT * FROM (TbA RIGHT JOIN TbB ON 1=1)')).toEqual(['TbA', 'TbB']);
+    expect(tables('SELECT * FROM (TbA JOIN TbB ON 1=1)')).toEqual(['TbA', 'TbB']);
+  });
+
+  it('keeps `UPDATE (A INNER JOIN B …)` as a write on A', () => {
+    expect(
+      scanSqlTables('UPDATE (TbA INNER JOIN TbB ON TbA.x = TbB.x) SET TbA.y = 1'),
+    ).toEqual([
+      { table: 'TbA', clause: 'UPDATE', access: 'write' },
+      { table: 'TbB', clause: 'JOIN', access: 'read' },
+    ]);
+  });
+});

@@ -33,6 +33,37 @@ import { normalizeAccessObjectName } from './vba-access-object-name';
 import { generateNodeId } from '../extraction/tree-sitter-helpers';
 import { isExactVbaFilesystemStatementReference } from '../extraction/vba/filesystem-statements';
 import { accessorMatches } from '../extraction/vba/calls';
+import { isExpressionBuiltin } from '../extraction/vba/expression-udf-scan';
+
+/**
+ * Issue #335 G3: refs from Access design expressions and SQL (form
+ * properties, saved queries) to user-defined VBA procedures.
+ */
+const VBA_UDF_SYNTHESIZERS: ReadonlySet<string> = new Set(['vba-expression-udf', 'vba-sql-udf']);
+
+function isVbaUdfRef(ref: { metadata?: Record<string, unknown> }): boolean {
+  return VBA_UDF_SYNTHESIZERS.has(String(ref.metadata?.synthesizedBy ?? ''));
+}
+
+/**
+ * Edges whose stored direction is handler-function -> control/layout: the
+ * whole-value expression handler and a UDF called from an event expression.
+ */
+function flipsToVbaExpressionHandler(ref: { referenceKind: string; metadata?: Record<string, unknown> }): boolean {
+  const by = ref.metadata?.synthesizedBy;
+  return by === 'vba-expression-handler' ||
+    (by === 'vba-expression-udf' && ref.referenceKind === 'event-handler');
+}
+
+/**
+ * Resolved rows kept (as `failed`, so a sync retries them) instead of deleted:
+ * the form/query extractor recreates these refs only when its OWN file
+ * changes, and their edges carry no `refName` resurrection stamp, so the row
+ * is what rebuilds the edge after the target procedure's file is re-indexed.
+ */
+function keepsResolvedVbaExpressionRow(ref: { metadata?: Record<string, unknown> }): boolean {
+  return ref.metadata?.synthesizedBy === 'vba-expression-handler' || isVbaUdfRef(ref);
+}
 
 /**
  * Outcome of resolving a single VBA call-stub (issue #110). Recorded on the
@@ -821,6 +852,12 @@ export class ReferenceResolver {
     if (ref.metadata?.synthesizedBy === 'vba-form-binding') {
       return matchVbaFormBinding(ref, this.context);
     }
+    // Issue #335 G3: a design-expression / SQL call binds only to a unique
+    // user-defined procedure. No fallthrough: a miss or an ambiguity stays
+    // a miss rather than binding a stub or a same-named symbol elsewhere.
+    if (isVbaUdfRef(ref)) {
+      return this.matchVbaUdf(ref);
+    }
     // Me.<Control> is path-scoped: a miss must never fall through to global
     // name matching, which could bind an unrelated same-named symbol.
     if (ref.metadata?.synthesizedBy === 'vba-me-control' && ref.metadata?.siblingPath) {
@@ -1063,8 +1100,9 @@ export class ReferenceResolver {
         }
       }
 
-      const expressionHandler =
-        ref.original.metadata?.synthesizedBy === 'vba-expression-handler';
+      const expressionHandler = flipsToVbaExpressionHandler(ref.original);
+      const udfRef = isVbaUdfRef(ref.original);
+      const keepsRow = keepsResolvedVbaExpressionRow(ref.original);
 
       return {
         // The form extractor only knows the wiring-site node. Resolution is
@@ -1074,7 +1112,7 @@ export class ReferenceResolver {
         source: expressionHandler ? ref.targetNodeId : ref.original.fromNodeId,
         target: expressionHandler ? ref.original.fromNodeId : ref.targetNodeId,
         kind,
-        ...(ref.original.metadata?.synthesizedBy === 'vba-source-object' || expressionHandler
+        ...(ref.original.metadata?.synthesizedBy === 'vba-source-object' || expressionHandler || udfRef
           ? { provenance: 'heuristic' as const }
           : {}),
         line: ref.original.line,
@@ -1096,8 +1134,8 @@ export class ReferenceResolver {
           // not the referenced function. If that target is re-indexed, the
           // form extractor recreates the ref; generic target resurrection
           // would otherwise reconstruct it backwards from the function.
-          ...(!expressionHandler ? { refName: ref.original.referenceName } : {}),
-          ...(!expressionHandler && ref.original.referenceKind !== kind
+          ...(!keepsRow ? { refName: ref.original.referenceName } : {}),
+          ...(!keepsRow && ref.original.referenceKind !== kind
             ? { refKind: ref.original.referenceKind }
             : {}),
           // Uniform marker for function-as-value edges (#756), regardless of
@@ -1140,10 +1178,20 @@ export class ReferenceResolver {
                 accessObjectKind: ref.original.metadata.accessObjectKind,
               }
             : {}),
-          ...(expressionHandler
+          ...(ref.original.metadata?.synthesizedBy === 'vba-expression-handler'
             ? {
                 synthesizedBy: 'vba-expression-handler',
                 eventName: ref.original.metadata?.eventName,
+              }
+            : {}),
+          // Issue #335 G3: which property (or saved query) holds the call.
+          ...(udfRef
+            ? {
+                synthesizedBy: ref.original.metadata?.synthesizedBy,
+                property: ref.original.metadata?.property,
+                ...(ref.original.metadata?.eventName
+                  ? { eventName: ref.original.metadata.eventName }
+                  : {}),
               }
             : {}),
           // Issue #251: keep the read/write direction on the resolved
@@ -1202,7 +1250,7 @@ export class ReferenceResolver {
     if (result.resolved.length > 0) {
       this.queries.deleteSpecificResolvedReferences(
         result.resolved
-          .filter((r) => r.original.metadata?.synthesizedBy !== 'vba-expression-handler')
+          .filter((r) => !keepsResolvedVbaExpressionRow(r.original))
           .map((r) => ({
           fromNodeId: r.original.fromNodeId,
           referenceName: r.original.referenceName,
@@ -1222,13 +1270,13 @@ export class ReferenceResolver {
     // interrupted run and the sweep can key off the pending count.
     if (
       result.unresolved.length > 0 ||
-      result.resolved.some((r) => r.original.metadata?.synthesizedBy === 'vba-expression-handler')
+      result.resolved.some((r) => keepsResolvedVbaExpressionRow(r.original))
     ) {
       this.queries.markReferencesFailed(
         [
           ...result.unresolved,
           ...result.resolved
-            .filter((r) => r.original.metadata?.synthesizedBy === 'vba-expression-handler')
+            .filter((r) => keepsResolvedVbaExpressionRow(r.original))
             .map((r) => r.original),
         ].map((r) => ({
           fromNodeId: r.fromNodeId,
@@ -1265,7 +1313,7 @@ export class ReferenceResolver {
     }
 
     const resolvedKeys = result.resolved
-      .filter((r) => r.original.metadata?.synthesizedBy !== 'vba-expression-handler')
+      .filter((r) => !keepsResolvedVbaExpressionRow(r.original))
       .map((r) => ({
       fromNodeId: r.original.fromNodeId,
       referenceName: r.original.referenceName,
@@ -1279,7 +1327,7 @@ export class ReferenceResolver {
     const unresolvedKeys = [
       ...result.unresolved,
       ...result.resolved
-        .filter((r) => r.original.metadata?.synthesizedBy === 'vba-expression-handler')
+        .filter((r) => keepsResolvedVbaExpressionRow(r.original))
         .map((r) => r.original),
     ].map((r) => ({
       fromNodeId: r.fromNodeId,
@@ -1461,7 +1509,7 @@ export class ReferenceResolver {
 
       // Clean up resolved refs so they don't appear in the next batch
       const resolvedKeys = result.resolved
-        .filter((r) => r.original.metadata?.synthesizedBy !== 'vba-expression-handler')
+        .filter((r) => !keepsResolvedVbaExpressionRow(r.original))
         .map((r) => ({
         fromNodeId: r.original.fromNodeId,
         referenceName: r.original.referenceName,
@@ -1479,7 +1527,7 @@ export class ReferenceResolver {
       const unresolvedKeys = [
         ...result.unresolved,
         ...result.resolved
-          .filter((r) => r.original.metadata?.synthesizedBy === 'vba-expression-handler')
+          .filter((r) => keepsResolvedVbaExpressionRow(r.original))
           .map((r) => r.original),
       ].map((r) => ({
         fromNodeId: r.fromNodeId,
@@ -1552,6 +1600,40 @@ export class ReferenceResolver {
    */
   getDetectedFrameworks(): string[] {
     return this.frameworks.map((f) => f.name);
+  }
+
+  /**
+   * Issue #335 G3: bind a call found in an Access design expression or SQL
+   * to a user-defined procedure: a public Function/Sub of a standard `.bas`
+   * module, or of the calling form's own `.cls` (`Form_X.form.txt` ->
+   * `Form_X.cls`). Built-ins never bind, stubs and private procedures are
+   * never candidates, and 2+ candidates fail closed.
+   */
+  private matchVbaUdf(ref: UnresolvedRef): ResolvedRef | null {
+    if (isExpressionBuiltin(ref.referenceName)) return null;
+    const norm = (p: string) => p.replace(/\\/g, '/').toLowerCase();
+    const refPath = norm(ref.filePath ?? '');
+    const ownCls = /\.(form|report)\.txt$/.test(refPath)
+      ? refPath.replace(/\.(form|report)\.txt$/, '.cls')
+      : null;
+    const lower = ref.referenceName.toLowerCase();
+    const candidates = this.context.getNodesByLowerName(lower).filter((n) => {
+      if (n.language !== 'vba' || n.kind !== 'function') return false;
+      if (n.name.toLowerCase() !== lower) return false;
+      if (n.visibility === 'private') return false;
+      const procKind = n.metadata?.procKind;
+      if (procKind !== 'function' && procKind !== 'sub') return false;
+      const file = norm(n.filePath);
+      return file.endsWith('.bas') || file === ownCls;
+    });
+    if (candidates.length !== 1) return null;
+    return {
+      original: ref,
+      targetNodeId: candidates[0]!.id,
+      // Same tier as the unique whole-value `vba-expression-handler` match in name-matcher's matchReference.
+      confidence: 0.9,
+      resolvedBy: 'exact-match',
+    };
   }
 
   /**

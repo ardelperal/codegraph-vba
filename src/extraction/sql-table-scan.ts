@@ -158,16 +158,16 @@ export const SQL_RESERVED_TABLE_TOKENS: ReadonlySet<string> = new Set([
 /**
  * Shared `FROM` / `JOIN` / `INTO` / `UPDATE <table>` regex. Same
  * shape as the three duplicates this module consolidates: group 1 is
- * the clause keyword (`FROM`/`JOIN`/`INTO`/`UPDATE`), group 2 is the
+ * the clause keyword (`FROM`/`JOIN`/`INTO`/`UPDATE`), group 3 is the
  * composite identifier — an optional bracketed/unbracketed schema
  * prefix followed by `.`, then a bracketed-or-bare identifier.
  *
- *   `FROM dbo.tblCustomers`         → m[2] = `dbo.tblCustomers`
- *   `FROM [My Schema].[My Table]`   → m[2] = `[My Schema].[My Table]`
- *   `FROM tblCustomers`             → m[2] = `tblCustomers`
- *   `FROM [Order Details]`          → m[2] = `[Order Details]`
+ *   `FROM dbo.tblCustomers`         → m[3] = `dbo.tblCustomers`
+ *   `FROM [My Schema].[My Table]`   → m[3] = `[My Schema].[My Table]`
+ *   `FROM tblCustomers`             → m[3] = `tblCustomers`
+ *   `FROM [Order Details]`          → m[3] = `[Order Details]`
  *
- * Brackets in `m[2]` are stripped by `scanSqlTables`, so the public
+ * Brackets in `m[3]` are stripped by `scanSqlTables`, so the public
  * table name is the unwrapped form (`dbo.tblCustomers` /
  * `My Schema.My Table`) — matching how plain `[Order Details]` is
  * also unwrapped to `Order Details`. `\p{L}` covers accented
@@ -177,9 +177,36 @@ export const SQL_RESERVED_TABLE_TOKENS: ReadonlySet<string> = new Set([
  * schema/table into separate groups) preserves byte-identity with the
  * three duplicates this module replaces, so every existing
  * regression test continues to apply without rewrites.
+ *
+ * Issue #335 (G2): the separator between the clause keyword and the
+ * identifier (group 2) is any run of whitespace and opening parentheses,
+ * with at least one such character (`(?=[\s(])[\s(]*`). Access writes
+ * nested joins as `FROM ((A INNER JOIN B ON …) INNER JOIN C ON …)`, so the
+ * first table of almost every multi-join query sits after `(`; the old
+ * `\s+` separator could not cross it and that table got no edge. The
+ * lookahead keeps a glued token (`FROMA`) from reading as `FROM A`.
+ *
+ * A name reached through `(` is a table only when that group is a JOIN
+ * group (see {@link PAREN_JOIN_TAIL_RE}); anything else behind a `(` (an
+ * `INSERT INTO t (a, b)` column list, or a dynamic `FROM " & t & " (g)`
+ * tail whose real table was a dropped VBA operand) is rejected in
+ * `scanSqlTables`. A subquery (`FROM (SELECT …)`) yields no row for the
+ * paren itself: the capture is `SELECT`, which the reserved-word list
+ * rejects, and the inner `FROM` is scanned on its own.
+ *
+ * Groups: 1 = clause keyword, 2 = separator, 3 = composite identifier.
  */
 const TABLE_RE =
-  /\b(FROM|JOIN|INTO|UPDATE|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE)\s+((?:(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*)\.)?(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*))/giu;
+  /\b(FROM|JOIN|INTO|UPDATE|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE)(?=[\s(])([\s(]*)((?:(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*)\.)?(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*))/giu;
+
+/**
+ * Issue #335 (B1): what must follow a table name reached through `(` for
+ * the group to be a join: an optional alias (`AS q` or a bare non-keyword
+ * identifier), then a JOIN keyword (`INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS`
+ * [`OUTER`] `JOIN`, or a bare `JOIN`). Matched at the end of the name.
+ */
+const PAREN_JOIN_TAIL_RE =
+  /^(?:\s+(?:AS\s+)?(?!(?:INNER|LEFT|RIGHT|FULL|CROSS|OUTER|JOIN|ON|WHERE|AS)\b)(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*))?\s+(?:(?:INNER|LEFT|RIGHT|FULL|CROSS)\s+(?:OUTER\s+)?|OUTER\s+)?JOIN\b/iu;
 
 /**
  * Scan a SQL string for `FROM` / `JOIN` / `INTO` / `UPDATE` table
@@ -211,11 +238,21 @@ export function scanSqlTables(sql: string): SqlTableScanRow[] {
     if (!SQL_TABLE_CLAUSES.has(clauseRaw)) continue;
     const clause = clauseRaw as SqlTableClause;
 
-    // m[2] is the composite (optional schema `.` table) with any
+    // m[3] is the composite (optional schema `.` table) with any
     // combination of brackets. Strip ALL brackets and surrounding
     // whitespace — the public node name is the unwrapped form.
-    const table = (m[2] ?? '').replace(/[\[\]]/g, '').trim();
+    const table = (m[3] ?? '').replace(/[\[\]]/g, '').trim();
     if (!table) continue;
+
+    // Issue #335 (B1): a name reached through `(` is a table only when its
+    // group is a join (`FROM ((A INNER JOIN B …)`, `JOIN (B INNER JOIN …)`,
+    // `UPDATE (A INNER JOIN B …)`), and never after INTO, where `(` opens a
+    // column list. A single-table `FROM (TbA)` therefore yields no row:
+    // silent beats a confident edge built from a column list.
+    if ((m[2] ?? '').includes('(')) {
+      if (clause === 'INTO') continue;
+      if (!PAREN_JOIN_TAIL_RE.test(sql.slice(re.lastIndex))) continue;
+    }
 
     // Reserved-word rejection — the FIRST identifier component is the
     // canonical SQL keyword to test (handles `WHERE.ID` too).

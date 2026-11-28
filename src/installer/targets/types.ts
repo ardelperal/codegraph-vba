@@ -48,10 +48,18 @@ export interface DetectionResult {
  * `unchanged` means we touched the file but its contents were already
  * what we'd write — used for byte-identical idempotent re-runs.
  */
+/**
+ * Why an install left a file alone. `gentle-ai`: the file holds a
+ * gentle-ai-managed block (issue #332).
+ */
+export type SkipReason = 'gentle-ai';
+
 export interface WriteResult {
   files: Array<{
     path: string;
-    action: 'created' | 'updated' | 'unchanged' | 'removed' | 'not-found' | 'kept';
+    action: 'created' | 'updated' | 'unchanged' | 'removed' | 'not-found' | 'kept' | 'skipped';
+    /** Why a `skipped` file was left alone; consumers word their output from it. */
+    reason?: SkipReason;
   }>;
   /**
    * Optional one-line notes the orchestrator surfaces verbatim — e.g.

@@ -9,6 +9,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+
+## [2.2.0] - 2026-11-28
+
 ### New Features
 
 - VBA: reading a `Property Get` through member access now creates a caller edge. This covers `obj.Prop`, `.Prop` inside `With`, `Me.Prop` and the first segment of `obj.Prop.Sub`, wherever the read appears. `codegraph callers <Property>` no longer reports properties that are in use as dead code. (#334)
@@ -19,7 +22,6 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - VBA: member calls now resolve to the receiver's class. A typed parameter (`ByRef a As Anexo`) types its receiver like a `Dim`. `With Me.Field` uses the type of the module-level field. A nested `With .Child` no longer loses the outer `With` subject. `a.Registrar` is no longer joined to an unrelated `Otra.Registrar` by a suffix match. A receiver whose type cannot be deduced stays an unresolved reference instead of being linked to a class by name. (#334)
 
 **Reindex needed:** run `codegraph index` on existing projects to see the new edges.
-
 
 ## [2.1.1] - 2026-09-19
 
@@ -280,3 +282,4 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 [2.0.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.0.0
 [2.1.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.1.0
 [2.1.1]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.1.1
+[2.2.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.2.0

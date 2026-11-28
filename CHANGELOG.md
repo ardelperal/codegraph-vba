@@ -9,6 +9,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### New Features
+
+- Windows: `scripts/compat/install-codegraph-shim.ps1` builds and installs a canonical `codegraph` launcher that resolves to the installed `@aroman22/codegraph-vba` package, for tools that expect the `codegraph` command (such as gentle-ai). It takes structured argv (no `cmd /c`) and honours `CODEGRAPH_NPM_SHIM`.
+
 
 ## [2.3.0] - 2026-11-28
 

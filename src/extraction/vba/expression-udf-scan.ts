@@ -13,7 +13,9 @@
  *  - text inside `[…]` brackets (field / object names);
  *  - a member access (`Me.F(…)`, `Forms!X!Y(…)`): the token after `.`/`!`;
  *  - a table position (`INSERT INTO T (a, b)`, `FROM T (…)`);
- *  - SQL keywords, SQL aggregates and VBA/Access built-in functions.
+ *  - SQL keywords, SQL aggregates and VBA/Access built-in functions;
+ *  - in SQL only, Jet/Access data type names (`PARAMETERS [p] Text (255)`,
+ *    `CREATE TABLE T (a Decimal(18,2))`): the `(` holds a size, not args.
  * An expression with unbalanced parentheses outside literals is malformed
  * and yields nothing.
  */
@@ -43,6 +45,26 @@ const TABLE_POSITION: ReadonlySet<string> = new Set([
   'from', 'join', 'into', 'update', 'table',
 ]);
 
+/**
+ * Issue #335 (F2): Jet/Access SQL data type names and their synonyms. In a
+ * SQL text a `(` after one of these is a size/precision, never a call.
+ */
+const SQL_DATA_TYPES: ReadonlySet<string> = new Set([
+  'text', 'char', 'character', 'varchar', 'nchar', 'nvarchar',
+  'alphanumeric', 'memo', 'longtext', 'longchar', 'ntext',
+  'decimal', 'dec', 'numeric', 'currency', 'money',
+  'byte', 'tinyint', 'short', 'smallint', 'integer1', 'integer2', 'integer4',
+  'long', 'int', 'integer', 'single', 'real', 'float', 'float4', 'float8',
+  'double', 'ieeesingle', 'ieeedouble', 'datetime', 'timestamp',
+  'binary', 'varbinary', 'longbinary', 'oleobject',
+  'bit', 'logical', 'logical1', 'yesno', 'boolean',
+  'counter', 'autoincrement', 'guid', 'uniqueidentifier',
+]);
+
+/** A text that opens with a SQL statement keyword is scanned as SQL. */
+const SQL_LEAD_RE =
+  /^\s*(?:SELECT|PARAMETERS|WITH|UPDATE|INSERT|DELETE|TRANSFORM|CREATE|ALTER|DROP)\b/i;
+
 const IDENT_RE = /[\p{L}_][\p{L}\p{N}_]*/uy;
 
 export function isExpressionBuiltin(name: string): boolean {
@@ -53,8 +75,16 @@ export function isExpressionBuiltin(name: string): boolean {
 /**
  * Distinct candidate UDF names called in `text`, in first-seen order
  * (case-insensitive de-dup, original spelling kept).
+ *
+ * `options.sql` says whether `text` is SQL (data type names are then not
+ * calls). When omitted, a text that opens with a SQL statement keyword
+ * (`SELECT`, `PARAMETERS`, `CREATE`, …) is treated as SQL.
  */
-export function scanUdfCallNames(text: string): string[] {
+export function scanUdfCallNames(
+  text: string,
+  options: { sql?: boolean } = {},
+): string[] {
+  const sql = options.sql ?? SQL_LEAD_RE.test(text);
   const names: string[] = [];
   const seen = new Set<string>();
   let prevSignificant = '';
@@ -97,6 +127,7 @@ export function scanUdfCallNames(text: string): string[] {
         prevSignificant !== '!' &&
         !TABLE_POSITION.has(prevWord) &&
         !KEYWORDS.has(lower) &&
+        !(sql && SQL_DATA_TYPES.has(lower)) &&
         !isExpressionBuiltin(word);
       if (isCall && !seen.has(lower)) {
         seen.add(lower);

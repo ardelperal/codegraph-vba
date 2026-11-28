@@ -45,7 +45,6 @@ import {
   UnresolvedReference,
 } from '../types';
 import { generateNodeId } from './tree-sitter-helpers';
-import { stripVbaComments } from './vba-preprocess';
 import { ACCESS_EVENT_PROPERTIES } from './vba/events';
 import {
   scanSqlTables,
@@ -112,11 +111,14 @@ export class VbaFormExtractor {
       // File node (always present so the watcher tracks the file).
       this.nodes.push(this.createFileNode());
 
-      // Strip VBA comments — comments can contain literal `Sub`/`Function`
-      // text that we don't want to misinterpret. Note: we deliberately do
-      // NOT run joinLineContinuations here — `.form.txt` files don't have
-      // VBA-style line continuations.
-      const cleaned = stripVbaComments(this.source);
+      // Issue #335 (B2/B3): only the SaveAsText layout is walked, and it is
+      // walked raw. Everything from the `CodeBehindForm` marker on is the
+      // form's code, owned by the sibling `.cls`; nothing in it may reach the
+      // graph from here. The layout itself has no VBA comments, and running
+      // the VBA comment stripper over it cut values at a `'` that follows a
+      // SaveAsText `\"` escape (`Tipo=\"D'Angelo\"`), because VBA quote
+      // parity does not know that escape.
+      const layout = VbaFormExtractor.layoutSection(this.source);
 
       // Resolve VB_Name attribute (first non-empty line).
       const vbName = this.detectVbName(this.source);
@@ -151,7 +153,7 @@ export class VbaFormExtractor {
 
       // A SaveAsText document is a recursive Begin/End block tree. Walk it
       // once so names, bindings, and section membership share one scope model.
-      this.walkBlocks(cleaned, formLayoutNode.id);
+      this.walkBlocks(layout, formLayoutNode.id);
     } catch (error) {
       this.errors.push({
         message: `VBA form extraction error: ${error instanceof Error ? error.message : String(error)}`,
@@ -302,6 +304,21 @@ export class VbaFormExtractor {
       if (octal) return String.fromCharCode(parseInt(octal, 8));
       return token === '\\\\' ? '\\' : '"';
     });
+  }
+
+  /**
+   * Issue #335 (S4): the `CodeBehindForm` line ends the layout. A `.form.txt`
+   * (and a `.report.txt`) embeds a copy of the module after it, which the
+   * sibling `.cls` owns. Lines before the marker keep their numbers.
+   */
+  private static readonly CODE_BEHIND_RE = /^\s*CodeBehind(?:Form|Report)\s*$/i;
+
+  private static layoutSection(src: string): string {
+    const lines = src.split('\n');
+    const marker = lines.findIndex((line) =>
+      VbaFormExtractor.CODE_BEHIND_RE.test(line),
+    );
+    return marker < 0 ? src : lines.slice(0, marker).join('\n');
   }
 
   private walkBlocks(src: string, formLayoutNodeId: string): void {
@@ -614,19 +631,23 @@ export class VbaFormExtractor {
         text = value.replace(/^=/, '');
         synthesizedBy = 'vba-expression-udf';
         break;
+      // Issue #335 (F1): the value is already decoded once by
+      // `decodePropertyValue`; a remaining `""` is a SQL string-literal
+      // escape, so the scan must see it as-is to skip the literal.
       case 'rowsource':
         if (valueList) return;
-        text = value.replace(/""/g, '"');
+        text = value;
         synthesizedBy = 'vba-sql-udf';
         break;
       case 'recordsource':
-        text = value.replace(/""/g, '"');
+        text = value;
         synthesizedBy = 'vba-sql-udf';
         break;
       default:
         return;
     }
-    for (const name of scanUdfCallNames(text)) {
+    const sql = synthesizedBy === 'vba-sql-udf';
+    for (const name of scanUdfCallNames(text, { sql })) {
       this.unresolvedReferences.push({
         fromNodeId: sourceNodeId,
         referenceName: name,
@@ -675,7 +696,7 @@ export class VbaFormExtractor {
     // `=F(a) & "x"`) call user functions too. Same kind and direction as
     // the whole-value handler, with its own tag so the whole-value contract
     // (and its resolution) stays unchanged.
-    for (const name of scanUdfCallNames(expression.slice(1))) {
+    for (const name of scanUdfCallNames(expression.slice(1), { sql: false })) {
       if (handler && name.toLowerCase() === handler.toLowerCase()) continue;
       this.unresolvedReferences.push({
         fromNodeId: wiringSiteNodeId,
@@ -904,10 +925,8 @@ export class VbaFormExtractor {
    * — the resolver handles the dual-match against `query` and `class`
    * nodes at lookup time.
    *
-   * Doubled-quote escapes (`""`) are unwarapped before classification;
-   * the regex capture already includes them as part of the value, so a
-   * single `.replace(/""/g, '"')` collapses them — same technique the
-   * `extractStringLiterals` helper uses for its emitted `text` field.
+   * The value arrives decoded once by `decodePropertyValue` (issue #335
+   * F1): a `""` still present is a SQL string-literal escape and is kept.
    *
    * Issue #203: `scanSqlTables` also drops SQL reserved-word captures
    * (`WHERE`, `ORDER`, `SET`, …) so a malformed SQL string never
@@ -920,9 +939,7 @@ export class VbaFormExtractor {
     synthesizedBy: string,
   ): void {
     if (!rawValue) return;
-    // Unwrap VBA doubled-quote escapes so a literal `""` inside the
-    // value becomes a single `"` before we classify and parse.
-    const value = rawValue.replace(/""/g, '"');
+    const value = rawValue;
     if (this.isLikelySql(value)) {
       const seen = new Set<string>();
       for (const row of scanSqlTables(value)) {

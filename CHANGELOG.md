@@ -15,7 +15,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
-- `install` leaves an agent instruction file alone when gentle-ai manages it, so the two CodeGraph guidance blocks no longer contradict each other. (#332)
+- `install` no longer adds a CodeGraph block to an agent instruction file that gentle-ai manages, and reports that file as skipped. A CodeGraph block left in such a file by an earlier install stays there; remove it by hand. (#332)
 
 
 ## [2.3.0] - 2026-11-28

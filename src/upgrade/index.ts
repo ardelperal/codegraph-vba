@@ -429,11 +429,14 @@ export async function runUpgrade(opts: UpgradeOptions, deps: UpgradeDeps): Promi
       logNpxRefreshNotice(deps);
       return 0;
     }
+    // A source checkout already said the flag was not applied (above); it is
+    // not a global install, so there is nothing to refresh here either.
+    if (method.kind === 'source') return 0;
     deps.log(c.dim('Refreshing agent surfaces as requested by --refresh-agents…'));
     let probe: VersionProbe = 'inconclusive';
     try {
       // Quiet probe: only gates the refresh against a stale shadowing install.
-      if (!(method.kind === 'npm' && method.scope === 'local')) probe = verifyResolvedVersion(latest, deps);
+      probe = probeResolvedVersion(latest, deps);
     } catch {
       /* an inconclusive probe must not fail the refresh */
     }
@@ -599,6 +602,18 @@ export function verifyResolvedVersion(latest: string, deps: UpgradeDeps): Versio
 }
 
 /**
+ * The version probe that gates the agent-surface refresh, shared by the
+ * post-update and already-up-to-date paths. A project-local npm install isn't
+ * served by PATH's `codegraph` (that would be some other install), so a probe
+ * there could only false-alarm: report it as inconclusive.
+ */
+function probeResolvedVersion(latest: string, deps: UpgradeDeps): VersionProbe {
+  const { method } = deps;
+  if (method.kind === 'npm' && method.scope === 'local') return 'inconclusive';
+  return verifyResolvedVersion(latest, deps);
+}
+
+/**
  * Log the outcome of the post-upgrade version probe. On a match the user
  * knows the current terminal is already serving the new version; on a
  * mismatch they get told exactly which stale install is hijacking their PATH
@@ -609,11 +624,9 @@ export function verifyResolvedVersion(latest: string, deps: UpgradeDeps): Versio
  * (which spawns the PATH-resolved binary) on it.
  */
 function reportResolvedVersion(latest: string, deps: UpgradeDeps): VersionProbe {
-  const { method } = deps;
-  // A project-local npm install isn't served by PATH's `codegraph` (that
-  // would be some other install) — a probe could only false-alarm.
-  if (method.kind === 'npm' && method.scope === 'local') return 'inconclusive';
-  const probe = verifyResolvedVersion(latest, deps);
+  const probe = probeResolvedVersion(latest, deps);
+  // probeResolvedVersion skips a project-local npm install; stay silent there.
+  if (deps.method.kind === 'npm' && deps.method.scope === 'local') return probe;
   switch (probe) {
     case 'match':
       deps.log(c.green(`✓ \`codegraph\` on your PATH now reports ${latest} — this terminal is already using it.`));
@@ -671,7 +684,7 @@ async function selfHealPromptHook(deps: UpgradeDeps): Promise<void> {
   const res = writePromptHookEntry('global');
   if (res.action === 'created' || res.action === 'updated') {
     deps.log(
-      c.dim('Enabled the CodeGraph-VBA front-load hook for Claude Code (structural prompts), as requested by --refresh-agents.'),
+      c.dim('Enabled the CodeGraph-VBA front-load hook for Claude Code (structural prompts), as requested by --refresh-agents. Disable any time: CODEGRAPH_NO_PROMPT_HOOK=1'),
     );
   }
 }

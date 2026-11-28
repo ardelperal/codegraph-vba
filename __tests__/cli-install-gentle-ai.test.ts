@@ -14,8 +14,12 @@ import * as os from 'os';
 import * as path from 'path';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
+const HAS_BUILD = fs.existsSync(BIN);
+if (!HAS_BUILD) {
+  console.warn(`cli-install-gentle-ai: skipped — ${BIN} is missing; run \`npm run build\` first.`);
+}
 
-it('install reports a gentle-ai-managed CLAUDE.md as skipped, not Updated, and keeps its bytes', () => {
+it.skipIf(!HAS_BUILD)('install reports a gentle-ai-managed CLAUDE.md as skipped, not Updated, and keeps its bytes', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-332-cli-'));
   try {
     const f = path.join(home, '.claude', 'CLAUDE.md');

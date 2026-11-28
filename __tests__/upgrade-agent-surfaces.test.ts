@@ -32,6 +32,7 @@ const ENV_KEYS = [
   'CODEGRAPH_NO_INSTALL_REFRESH',
   'CODEGRAPH_NO_PROMPT_HOOK',
   'CODEGRAPH_PROMPT_HOOK',
+  'GIT_CEILING_DIRECTORIES',
 ] as const;
 
 /** Map of every file under `dir` (relative path → content). */
@@ -150,6 +151,7 @@ describe('Issue #332 — fixture home with a gentle-ai-managed CLAUDE.md', () =>
       // Kill-switches only narrow the explicit opt-in; the default path already
       // skips every surface, so setting them must not change the result.
       process.env.CODEGRAPH_NO_INSTALL_REFRESH = '1';
+      process.env.CODEGRAPH_NO_PROMPT_HOOK = '1';
       const before = snapshot(tmpHome);
       const { deps, calls } = fakeDeps();
 
@@ -171,11 +173,14 @@ describe('Issue #332 — fixture home with a gentle-ai-managed CLAUDE.md', () =>
     });
 
     it('still wires the Claude prompt hook for a configured Claude install', async () => {
-      const { deps } = fakeDeps();
+      const { deps, logs } = fakeDeps();
 
       await runUpgrade({ refreshAgents: true }, deps);
 
       expect(fs.existsSync(path.join(tmpHome, '.claude', 'settings.json'))).toBe(true);
+      const hookLine = logs.find((l) => l.includes('front-load hook'));
+      expect(hookLine).toMatch(/as requested by --refresh-agents/);
+      expect(hookLine).toMatch(/Disable any time: CODEGRAPH_NO_PROMPT_HOOK=1/);
     });
 
     it('CODEGRAPH_NO_INSTALL_REFRESH=1 still disables the refresh under the opt-in', async () => {
@@ -241,6 +246,33 @@ describe('Issue #332 — fixture home with a gentle-ai-managed CLAUDE.md', () =>
       expect(logs.join('\n')).toMatch(/--refresh-agents was not applied: a source checkout/);
     });
 
+    it('an up-to-date source checkout with --refresh-agents refreshes nothing', async () => {
+      // The source branch runs real git against method.root. Point it at an
+      // empty temp dir and stop git from discovering a parent repository, so
+      // every git call fails and the version comparison (1.0.0 = 1.0.0) makes
+      // the checkout count as up to date.
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-332-src-'));
+      process.env.GIT_CEILING_DIRECTORIES = path.dirname(root);
+      try {
+        const before = snapshot(tmpHome);
+        const { deps, calls, logs } = fakeDeps({
+          method: { kind: 'source', root },
+          resolveLatest: async () => '1.0.0',
+          installedPackageVersion: '1.0.0',
+        });
+
+        const code = await runUpgrade({ refreshAgents: true }, deps);
+
+        expect(code).toBe(0);
+        expect(logs.join('\n')).toMatch(/Already up to date/);
+        expect(logs.join('\n')).toMatch(/--refresh-agents was not applied: a source checkout/);
+        expect(calls.some((c) => c.args.includes('--refresh') || c.args.some((a) => a.includes('install --refresh')))).toBe(false);
+        expect(snapshot(tmpHome)).toEqual(before);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
     it('CODEGRAPH_NO_PROMPT_HOOK=1 still disables the prompt hook under the opt-in', async () => {
       process.env.CODEGRAPH_NO_PROMPT_HOOK = '1';
       const { deps } = fakeDeps();
@@ -276,8 +308,26 @@ describe('Issue #332 — fixture home with a gentle-ai-managed CLAUDE.md', () =>
       expect(result.files).toContainEqual({
         path: path.join(tmpHome, '.claude', 'CLAUDE.md'),
         action: 'skipped',
+        reason: 'gentle-ai',
       });
       expect(fs.readFileSync(path.join(tmpHome, '.claude', 'CLAUDE.md'), 'utf-8')).toBe(before);
+    });
+
+    it('a file with both a CodeGraph block from an earlier install and a gentle-ai block is left byte-identical', () => {
+      // Cleanup of the earlier block is out of scope for #332: the user
+      // removes it by hand. Install must not rewrite or duplicate it.
+      const file = path.join(tmpHome, '.claude', 'CLAUDE.md');
+      const body = `# Mine\n\n<!-- CODEGRAPH_START -->\n## CodeGraph\nold block\n<!-- CODEGRAPH_END -->\n\n${GENTLE_AI_BLOCK}\n`;
+      fs.writeFileSync(file, body);
+      const claude = getTarget('claude');
+      if (!claude) throw new Error('claude target missing');
+
+      const result = claude.install('global', { autoAllow: false });
+      const reports = refreshTargets(ALL_TARGETS, 'global');
+
+      expect(fs.readFileSync(file, 'utf-8')).toBe(body);
+      expect(result.files).toContainEqual({ path: file, action: 'skipped', reason: 'gentle-ai' });
+      expect(reports.find((r) => r.id === 'claude')?.skippedPaths).toContain(file);
     });
 
     it('upgrade (default and --refresh-agents), install and install --refresh never change skills directories', async () => {

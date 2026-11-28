@@ -247,9 +247,10 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
       if (file.action === 'created') sawCreated = true;
       if (file.action === 'updated') sawUpdated = true;
       if (file.action === 'skipped') {
-        // Issue #332: gentle-ai owns this file's CodeGraph guidance — it was
-        // left byte-identical, so say so instead of reporting "Updated".
-        clack.log.info(`${target.displayName}: skipped ${tildify(file.path)} (managed by gentle-ai)`);
+        // Issue #332: the file was left byte-identical, so say why instead of
+        // reporting "Updated". The reason comes from the target, never assumed.
+        const why = file.reason === 'gentle-ai' ? ' (managed by gentle-ai)' : '';
+        clack.log.info(`${target.displayName}: skipped ${tildify(file.path)}${why}`);
         continue;
       }
       const verb = file.action === 'unchanged'
@@ -389,7 +390,10 @@ export interface RefreshReport {
   status: RefreshStatus;
   /** Absolute paths created, updated, or removed by the refresh. */
   changedPaths: string[];
-  /** Absolute paths left alone because gentle-ai manages them (issue #332). */
+  /**
+   * Absolute paths left alone because gentle-ai manages them (issue #332):
+   * only `skipped` entries whose reason is `gentle-ai`.
+   */
   skippedPaths: string[];
 }
 
@@ -428,7 +432,9 @@ export function refreshTargets(
     const changedPaths = result.files
       .filter((f) => f.action === 'created' || f.action === 'updated' || f.action === 'removed')
       .map((f) => f.path);
-    const skippedPaths = result.files.filter((f) => f.action === 'skipped').map((f) => f.path);
+    const skippedPaths = result.files
+      .filter((f) => f.action === 'skipped' && f.reason === 'gentle-ai')
+      .map((f) => f.path);
     return {
       ...base,
       status: changedPaths.length > 0 ? ('refreshed' as const) : ('unchanged' as const),

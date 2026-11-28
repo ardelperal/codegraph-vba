@@ -198,6 +198,97 @@ describe('issue #335 G3: UDF calls from form expressions and SQL', () => {
     expect(edgesTouching(cg, 'Count')).toEqual([]);
   });
 
+  it('never treats a SQL data type as a call in a saved query that does not open with a SQL keyword', async () => {
+    // Jet wants PARAMETERS first; this shape opens with `(` so the keyword
+    // auto-detection would miss it. A saved query is always SQL, so the
+    // `Text(255)` data type must not bind to the user function `Text`.
+    const cg = await indexProject({
+      'src/queries/qryUnion.sql':
+        '(SELECT TbA.Id FROM TbA UNION SELECT TbB.Id FROM TbB)\r\nPARAMETERS [pNombre] Text(255);\r\n',
+      'src/queries/queries.json': JSON.stringify({ queries: [{ name: 'qryUnion' }] }),
+      'src/modules/Modulo.bas': `Attribute VB_Name = "Modulo"
+Option Compare Database
+
+Public Function Text(ByVal x As Variant) As String
+    Text = "t"
+End Function
+`,
+    });
+    const fn = named(cg, 'Text', 'function');
+    const query = named(cg, 'qryUnion', 'query');
+    expect(cg.getOutgoingEdges(query.id).filter((e) => e.target === fn.id)).toEqual([]);
+    expect(cg.getCallers(fn.id)).toEqual([]);
+  });
+
+  it('gives a Value List RowSource no UDF reference', async () => {
+    const cg = await indexProject({
+      'Form_FormUdf.form.txt': `Version =20
+Begin Form
+    Begin
+        Begin Section
+            Name ="Detalle"
+            Begin ComboBox
+                Name ="ComboLista"
+                RowSourceType ="Value List"
+                RowSource ="MiFunc(1);2;3"
+            End
+        End
+    End
+End
+`,
+      'Modulo.bas': MODULE,
+    });
+    const fn = named(cg, 'MiFunc', 'function');
+    const combo = named(cg, 'ComboLista', 'form-instance-control');
+    const comboEdges = [...cg.getIncomingEdges(combo.id), ...cg.getOutgoingEdges(combo.id)];
+    expect(comboEdges.filter((e) => e.metadata?.synthesizedBy === 'vba-sql-udf')).toEqual([]);
+    expect(comboEdges.filter((e) => e.source === fn.id || e.target === fn.id)).toEqual([]);
+    expect(cg.getCallers(fn.id)).toEqual([]);
+  });
+
+  it('does not index the CodeBehindReport section of a .report.txt', async () => {
+    const cg = await indexProject({
+      'Report_RepUdf.report.txt': `Version =20
+VersionRequired =20
+Begin Report
+    Begin
+        Begin Section
+            Name ="Detalle"
+            Begin TextBox
+                Name ="TextoRep"
+                ControlSource ="Campo"
+            End
+        End
+    End
+End
+CodeBehindReport
+Attribute VB_GlobalNameSpace = False
+Attribute VB_Creatable = True
+Attribute VB_PredeclaredId = True
+Attribute VB_Exposed = False
+Option Compare Database
+
+Private Sub Report_Open(Cancel As Integer)
+    Me.RecordSource = "SELECT * FROM TbRep"
+    Me!TextoRep.ControlSource = "=MiFunc(1)"
+End Sub
+    RecordSource ="SELECT * FROM TbRep"
+    ControlSource ="=MiFunc(1)"
+    OnFormat ="=MiFunc(1)"
+`,
+      'Modulo.bas': MODULE,
+    });
+    named(cg, 'Report_RepUdf', 'report-layout');
+    named(cg, 'TextoRep', 'form-instance-control');
+    expect(cg.searchNodes('TbRep').filter((h) => h.node.name === 'TbRep')).toEqual([]);
+    const fn = named(cg, 'MiFunc', 'function');
+    const fromReport = [...cg.getIncomingEdges(fn.id), ...cg.getOutgoingEdges(fn.id)].filter((e) => {
+      const other = cg.getNode(e.source === fn.id ? e.target : e.source);
+      return other?.filePath.endsWith('.report.txt');
+    });
+    expect(fromReport).toEqual([]);
+  });
+
   it('links a public function of the form own .cls', async () => {
     const cg = await indexProject({
       'Form_FormUdf.form.txt': `Version =20

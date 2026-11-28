@@ -934,12 +934,11 @@ export class VbaFormExtractor {
    */
   private emitBinding(
     sourceNodeId: string,
-    rawValue: string,
+    value: string,
     lineNum: number,
     synthesizedBy: string,
   ): void {
-    if (!rawValue) return;
-    const value = rawValue;
+    if (!value) return;
     if (this.isLikelySql(value)) {
       const seen = new Set<string>();
       for (const row of scanSqlTables(value)) {

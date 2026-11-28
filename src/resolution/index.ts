@@ -1603,9 +1603,6 @@ export class ReferenceResolver {
   }
 
   /**
-   * Check if reference is to a built-in or external symbol
-   */
-  /**
    * Issue #335 G3: bind a call found in an Access design expression or SQL
    * to a user-defined procedure: a public Function/Sub of a standard `.bas`
    * module, or of the calling form's own `.cls` (`Form_X.form.txt` ->
@@ -1633,11 +1630,15 @@ export class ReferenceResolver {
     return {
       original: ref,
       targetNodeId: candidates[0]!.id,
+      // Same tier as the unique whole-value `vba-expression-handler` match in name-matcher's matchReference.
       confidence: 0.9,
       resolvedBy: 'exact-match',
     };
   }
 
+  /**
+   * Check if reference is to a built-in or external symbol
+   */
   private isBuiltInOrExternal(ref: UnresolvedRef): boolean {
     const name = ref.referenceName;
     const isJsTs = ref.language === 'typescript' || ref.language === 'javascript'

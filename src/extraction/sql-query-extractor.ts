@@ -172,7 +172,8 @@ export class SqlQueryExtractor {
    * nothing.
    */
   private sweepUdfCalls(queryId: string): void {
-    for (const name of scanUdfCallNames(this.source)) {
+    // A saved query is always SQL, whatever keyword (or `(`) it opens with.
+    for (const name of scanUdfCallNames(this.source, { sql: true })) {
       this.unresolvedReferences.push({
         fromNodeId: queryId,
         referenceName: name,

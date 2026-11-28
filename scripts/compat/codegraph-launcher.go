@@ -2,29 +2,40 @@
 // CLI to the user's installed @aroman22/codegraph-vba fork (npm or pnpm) without
 // relying on broken symlinks to the fork's working tree.
 //
-// Search order (first match wins; CODEGRAPH_NPM_SHIM env var overrides all):
-//   1. %CODEGRAPH_NPM_SHIM% (absolute path)
-//   2. $USERPROFILE/node_modules/@aroman22/codegraph-vba/npm-shim.js   (user npm prefix)
-//   3. $USERPROFILE/AppData/Roaming/npm/node_modules/@aroman22/codegraph-vba/npm-shim.js
-//   4. $USERPROFILE/AppData/Local/pnpm/global/5/node_modules/@aroman22/codegraph-vba/npm-shim.js
+// Search order (first match wins):
+//  1. %CODEGRAPH_NPM_SHIM% — must be an absolute path; a relative value is
+//     rejected. When set, it is authoritative: an unusable value is an error.
+//  2. `npm root -g` + /@aroman22/codegraph-vba/npm-shim.js — the CURRENT global
+//     install. Bounded by a 2s timeout; on timeout or error the launcher falls
+//     through to the fixed candidates. It runs first on purpose so a stale old
+//     install under %USERPROFILE%\node_modules never wins over it.
+//  3. Fixed candidates: %APPDATA%\npm, pnpm global, %USERPROFILE%\node_modules,
+//     then common Linux / macOS prefixes.
 //
-// All searches use filepath.EvalSymlinks to skip dead symlinks, and every candidate
-// is verified with os.Stat before use. node.exe is resolved via exec.LookPath so
-// the user's PATH wins; no shell, no cmd.exe double-expansion. Exit codes are
-// propagated verbatim so MCP server failures surface as MCP errors, not silent 0.
-//
-// Replacement target: replaces the legacy `codegraph.cmd` (which suffered the
-// cmd.exe CALL %* second-expansion / metacharacter bug) and the broken batch
-// adapter while keeping the original shim-installer architecture intact.
+// Every candidate is verified with os.Stat and resolved with
+// filepath.EvalSymlinks, so dead symlinks are skipped and node receives the real
+// path. node is resolved via exec.LookPath so the user's PATH wins; no shell, no
+// cmd.exe double-expansion. Exit codes are propagated verbatim so MCP server
+// failures surface as MCP errors, not silent 0.
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+// npmRootTimeout bounds `npm root -g` so a stalled npm never hangs the MCP server.
+const npmRootTimeout = 2 * time.Second
+
+// npmRootWaitDelay bounds how long we wait for npm's pipes after the timeout
+// kills it. On Windows npm is npm.cmd -> cmd.exe -> node; killing cmd.exe leaves
+// node holding stdout open, and without WaitDelay Output() would block on it.
+const npmRootWaitDelay = 500 * time.Millisecond
 
 func main() {
 	npmShim, err := findNpmShim()
@@ -60,33 +71,54 @@ func main() {
 	}
 }
 
+// shimLookup holds the inputs of the shim search so tests can inject them.
+type shimLookup struct {
+	home     string
+	override string
+	npmRoot  func() (string, error)
+}
+
 func findNpmShim() (string, error) {
 	home, herr := os.UserHomeDir()
 	if herr != nil || home == "" {
 		home = os.Getenv("USERPROFILE")
 	}
-	if home == "" {
+	return shimLookup{
+		home:     home,
+		override: strings.TrimSpace(os.Getenv("CODEGRAPH_NPM_SHIM")),
+		npmRoot:  discoverNpmRoot,
+	}.find()
+}
+
+func (l shimLookup) find() (string, error) {
+	if l.override != "" {
+		if !filepath.IsAbs(l.override) {
+			return "", fmt.Errorf("CODEGRAPH_NPM_SHIM must be an absolute path to npm-shim.js, got %q", l.override)
+		}
+		resolved, ok, err := resolveShim(l.override)
+		if err != nil {
+			return "", fmt.Errorf("CODEGRAPH_NPM_SHIM=%s: %w", l.override, err)
+		}
+		if ok {
+			return resolved, nil
+		}
+	}
+
+	if l.home == "" {
 		return "", fmt.Errorf("could not resolve user home directory")
 	}
 
-	if override := strings.TrimSpace(os.Getenv("CODEGRAPH_NPM_SHIM")); override != "" {
-		if ok, err := verifyShim(override); err == nil && ok {
-			return override, nil
-		} else if err != nil {
-			return "", fmt.Errorf("CODEGRAPH_NPM_SHIM=%s: %w", override, err)
+	// First try the real npm global root via `npm root -g`. This respects any
+	// custom npm prefix and keeps a stale install at a fixed path from winning.
+	if l.npmRoot != nil {
+		if npmRoot, err := l.npmRoot(); err == nil && npmRoot != "" {
+			if shim, ok, _ := resolveShim(filepath.Join(npmRoot, "@aroman22", "codegraph-vba", "npm-shim.js")); ok {
+				return shim, nil
+			}
 		}
 	}
 
-	// First try to discover the real npm global root via `npm root -g`. This
-	// respects any custom npm prefix the user has set (e.g. ~/.npm-global/ on
-	// Linux, %AppData%\Roaming\npm on Windows) and works on every platform
-	// without hardcoding path layouts.
-	if npmRoot, err := discoverNpmRoot(); err == nil && npmRoot != "" {
-		if shim, ok, _ := resolveShim(filepath.Join(npmRoot, "@aroman22", "codegraph-vba", "npm-shim.js")); ok {
-			return shim, nil
-		}
-	}
-
+	home := l.home
 	candidates := []string{
 		// Windows
 		filepath.Join(home, "AppData", "Roaming", "npm", "node_modules", "@aroman22", "codegraph-vba", "npm-shim.js"),
@@ -110,7 +142,7 @@ func findNpmShim() (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("npm-shim.js not found for @aroman22/codegraph-vba. Tried: %s", strings.Join(candidates, "; "))
+	return "", fmt.Errorf("npm-shim.js not found for @aroman22/codegraph-vba. Tried: npm root -g; %s", strings.Join(candidates, "; "))
 }
 
 func discoverNpmRoot() (string, error) {
@@ -118,7 +150,19 @@ func discoverNpmRoot() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	out, err := exec.Command(npm, "root", "-g").Output()
+	return npmRootVia(npm, npmRootTimeout)
+}
+
+// npmRootVia runs `<npm> root -g` and gives up after timeout.
+func npmRootVia(npm string, timeout time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, npm, "root", "-g")
+	cmd.WaitDelay = npmRootWaitDelay
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("npm root -g timed out after %s", timeout)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -135,7 +179,7 @@ func resolveShim(path string) (string, bool, error) {
 	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		// EvalSymlinks can fail if the symlink target is missing; fall back to the
+		// Stat followed the path, so this is unexpected; fall back to the
 		// original path because the launcher still needs to error cleanly.
 		return path, true, nil
 	}
@@ -144,9 +188,4 @@ func resolveShim(path string) (string, bool, error) {
 		return "", false, fmt.Errorf("symlink target %q is unusable", resolved)
 	}
 	return resolved, true, nil
-}
-
-func verifyShim(path string) (bool, error) {
-	_, ok, err := resolveShim(path)
-	return ok, err
 }

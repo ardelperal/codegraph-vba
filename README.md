@@ -158,7 +158,11 @@ The fork's npm binary is `codegraph-vba`. Tools that expect the canonical `codeg
 pwsh scripts/compat/install-codegraph-shim.ps1
 ```
 
-The script builds `scripts/compat/codegraph-launcher.go` (Go required) into `%LOCALAPPDATA%\codegraph-vba-compat\bin` and adds that directory to your user `PATH`. Set `CODEGRAPH_NPM_SHIM` to an absolute `npm-shim.js` path to override the lookup.
+The script builds `scripts/compat/codegraph-launcher.go` (Go required) into `%LOCALAPPDATA%\codegraph-vba-compat\bin` (override with `CODEGRAPH_SHIM_DIR`) and appends that directory to your user `PATH` if it is not already there, keeping your existing `PATH` entries (including `%VAR%` ones) unchanged. The launcher finds the package through `npm root -g` first (given up after 2 seconds), then common npm/pnpm install locations. Set `CODEGRAPH_NPM_SHIM` to an absolute `npm-shim.js` path to override the lookup; a relative path is rejected.
+
+- **Another `codegraph` wins?** The directory is appended, so a `codegraph` found earlier on `PATH` takes precedence. Check with `where.exe codegraph`; remove or uninstall the other one, or move the `codegraph-vba-compat\bin` entry above it in your user `PATH` (Environment Variables dialog).
+- **Access denied when re-running?** A running `codegraph` (an MCP server started by your agent) is holding `codegraph.exe`. Close the agent or stop that MCP server, then run the script again.
+- **Removal:** delete the directory (`Remove-Item -Recurse "$env:LOCALAPPDATA\codegraph-vba-compat"`) and remove the `codegraph-vba-compat\bin` entry from your user `Path` in *Settings → System → About → Advanced system settings → Environment Variables*, then restart your terminal.
 
 ## Why CodeGraph?
 

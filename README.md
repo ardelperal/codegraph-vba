@@ -399,6 +399,7 @@ The two are **sibling tools**: Dysflow owns the Access binary round-trip (sync, 
 | **`Enum` / `Const` domain dictionaries** | `.bas`/`.cls` enum blocks and module constants | — | `enum`, `enum_member`, and `constant` nodes linked to their module/class; constant string values are preserved in metadata for local resolution |
 | **Saved Access QueryDefs** | `queries/<Name>.sql` | — | `query` node per Dysflow-exported `.sql` file with `references` edges to tables named by `FROM` / `JOIN` / `INTO` / `UPDATE` |
 | **`New Clase(...)`** | `.bas`/`.cls` instantiation | — | `references` edge with `synthesizedBy: 'vba-new-binding'` |
+| **Member access `obj.Prop` / `.Prop` / `Me.Prop`** | `.bas`/`.cls` procedure reading or writing a member of a typed project-class receiver (`Dim`, parameter or `With` subject) | `Property Get` / `Let` / `Set` or method of that class | `calls` edge with `synthesizedBy: 'vba-member-access'` and `metadata.access` = `get` / `let` / `set`; a public field or unknown member leaves no edge (#334) |
 | **SQL in VBA strings** | `.bas`/`.cls` SQL inside `DoCmd.RunSQL` / `CurrentDb.OpenRecordset` / `CurrentDb.Execute` / `db.Execute` | — | Table names extracted from `FROM`/`INTO`/`UPDATE <table>` → `references` edges with `synthesizedBy: 'vba-sql-table'` |
 
 **Hard invariants** enforced by the extractor and verified by tests:

@@ -4022,7 +4022,7 @@ describe('VbaExtractor — With block implicit receiver calls (Issue #43)', () =
     expect(edge).toBeDefined();
   });
 
-  it('property assignment `.Caption = ...` inside a With block stays silent', () => {
+  it('property assignment `.Caption = ...` inside a With block is a `let` access, not a call', () => {
     const src = [
       'Sub F()',
       '  Dim label As LabelView',
@@ -4032,8 +4032,14 @@ describe('VbaExtractor — With block implicit receiver calls (Issue #43)', () =
       'End Sub',
     ].join('\n');
     const r = extract('src/modules/Mod.bas', src);
-    const target = r.nodes.find((n) => n.name === 'LabelView.Caption');
-    expect(target).toBeUndefined();
+    // Issue #334: the write now reaches the `Property Let` through a
+    // per-access stub; it is still never a plain call stub.
+    const targets = r.nodes.filter((n) => n.name === 'LabelView.Caption');
+    expect(targets.map((n) => n.metadata)).toEqual([{ stub: true, access: 'let' }]);
+    const edges = r.edges.filter((e) => e.kind === 'calls' && e.target === targets[0]?.id);
+    expect(edges.map((e) => [e.metadata?.synthesizedBy, e.metadata?.access])).toEqual([
+      ['vba-member-access', 'let'],
+    ]);
   });
 
   it('runtime typed receiver `With rs As DAO.Recordset` keeps `.MoveNext` silent', () => {

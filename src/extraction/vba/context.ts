@@ -1034,6 +1034,17 @@ export class VbaExtractorContext {
   }
 
   /**
+   * Issue #334: the module-level (`'module'` bucket) declaration of `name`,
+   * ignoring procedure locals. `With Me.Field` names the class member, so a
+   * local of the same name must not be consulted to decide eligibility.
+   */
+  public lookupModuleVarType(name: string): { outer: string; qualified: boolean } | undefined {
+    const entry = this.localVarTypeMap.get('module')?.get(name.toLowerCase());
+    if (!entry || entry.qualified || PRIMITIVE_TYPES.has(entry.outer.toLowerCase())) return undefined;
+    return entry;
+  }
+
+  /**
    * Issue #205: shared writer for the procedure-scoped
    * `localVarTypeMap`. `scopeKey` is `'module'` for module-level
    * `Dim`s, or the procedure's `startLine` (stringified) for

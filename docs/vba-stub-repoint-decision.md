@@ -98,6 +98,14 @@ Consumer impact:
   `RUNTIME_RECEIVER_BLACKLIST` names — a class named `DoCmd` or `Application`
   was never linked either — now extended to the rest of the canonical set.
 
+## What #334 changed
+
+- **Member-access stubs.** A read or write of a member of a typed project-class receiver (`obj.Prop`, `.Prop` inside `With`, `Set obj.Prop = o`) produces a stub with node `metadata.access` = `get`, `let` or `set`. Its edge has `synthesizedBy: 'vba-member-access'` and the same `access`.
+- **Accessor narrowing.** Step 1 (exact `qualifiedName`) keeps only the candidates that match the access: `get` accepts a `Property Get` or a plain `Sub`/`Function`, while `let` and `set` accept only their own accessor. A `Property Get` and `Property Let` with the same name are therefore no longer `declined-ambiguous`.
+- **No dangling member stubs.** A member-access stub that ends `declined-not-found` (a public field, an unknown member) is deleted together with its edges, instead of staying `stub:true`. `declined-ambiguous` member stubs are kept and stamped as before.
+- **Receiver typing.** Typed parameters (`ByRef a As Anexo`) now type their receiver, so `a.Member` and `With a` produce class-qualified stubs. A receiver whose type cannot be deduced never becomes a class-qualified stub; its `With` members stay `member-with` unresolved references.
+- **Known limitation.** On an incremental `codegraph sync`, a member-access stub deleted as `declined-not-found` is not re-created when the accessor is added to the class later without re-extracting the caller file. In that case run `codegraph index` (or touch the caller file) to get the edge.
+
 ## Migration from the round-5 prompt
 
 | Round-5 prompt expected | Round-5 actual (shipped) | Consumer SQL change |

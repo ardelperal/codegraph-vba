@@ -19,6 +19,8 @@ import {
   emitQualifiedStatementCallEdge,
   normalizeWithReceiver,
   detectWithMemberCall,
+  scanMemberAccess,
+  singleLineIfCondition,
 } from './calls';
 import { scanMeControlReferences, scanFormsBang } from './controls';
 import { scanModuleVariableReferences } from './module-vars';
@@ -171,8 +173,28 @@ export const RULES: readonly VbaExtractionRule<unknown>[] = [
     requires: 'inside-procedure',
     emit: (m, ctx) => {
       const receiver = normalizeWithReceiver(m[1] ?? '');
+      // Issue #334: always push a frame so `End With` pops the frame it
+      // opened. A receiver that cannot be named (`With .Hijo`, a runtime
+      // object) pushes the empty string, which reads as "no receiver": its
+      // `.Member` lines must not be attributed to the enclosing `With`.
+      // A dotted receiver (`With a.Hijo`) is not the type of `a` either:
+      // keep the whole chain so it never resolves as a typed local.
+      const chain = /^(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*)(?:\.(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*))+/u.exec(
+        (m[1] ?? '').trim(),
+      );
+      // `With Me.Field` reads a member of the current class: when `Field` is
+      // a module-level variable, its declared type is the With subject.
+      const meField = /^Me\s*\.\s*(?:\[([^\]]+)\]|(\p{L}[\p{L}\p{N}_]*))\s*$/iu.exec(
+        (m[1] ?? '').trim(),
+      );
+      if (meField) {
+        const field = meField[1] ?? meField[2] ?? '';
+        const subject = ctx.lookupModuleVarType(field) ? field : '';
+        ctx.vbaWithStack.push(subject);
+        return subject ? { receiver: subject } : null;
+      }
+      ctx.vbaWithStack.push(receiver ? (chain ? chain[0] : receiver) : '');
       if (!receiver) return null;
-      ctx.vbaWithStack.push(receiver);
       return { receiver };
     },
   }),
@@ -377,6 +399,29 @@ export function createCallsAndSqlClassifier(
         // mask so an argument list made only of string literals stays visible.
         const clauseLines =
           stmtProcStartBodyClauses ?? splitSingleLineIfClauses(stmtScanLine);
+        // Issue #334: the receiver a `.Member` access on this line belongs
+        // to. On a `With .Hijo` line the rule above has already pushed the
+        // new frame, but `.Hijo` itself reads the ENCLOSING subject.
+        const memberWithReceiver = WITH_START_RE.test(stmtScanLine)
+          ? ctx.vbaWithStack[ctx.vbaWithStack.length - 2]
+          : ctx.vbaWithStack[ctx.vbaWithStack.length - 1];
+        // Issue #334: `splitSingleLineIfClauses` keeps only the body of a
+        // single-line `If … Then …`; its condition is still a read.
+        const ifCondition = stmtProcStartBodyClauses
+          ? null
+          : singleLineIfCondition(stmtScanLine);
+        if (ifCondition) {
+          // The condition text starts at the line's first non-blank.
+          const conditionColumn = stmtScanLine.length - stmtScanLine.trimStart().length;
+          scanMemberAccess(
+            ctx,
+            ifCondition,
+            stack[stack.length - 1]!,
+            lineNum,
+            memberWithReceiver,
+            conditionColumn,
+          );
+        }
             for (const clauseLine of clauseLines) {
               const caller = stack[stack.length - 1]!;
               // Issue #262: intrinsic filesystem STATEMENTS have reserved grammar,
@@ -476,6 +521,11 @@ export function createCallsAndSqlClassifier(
               });
             }
           }
+
+          // Issue #334: member reads/writes (`obj.Prop`, `.Prop`, `Me.Prop`)
+          // anywhere in the clause. Runs last so the call detectors' dedupe
+          // keys suppress a duplicate of a call they already emitted.
+          scanMemberAccess(ctx, clauseLine, stack[stack.length - 1]!, lineNum, memberWithReceiver);
         }
 
         // B4 (hueco 6): `DoCmd.OpenForm "FormName"` modelling — the literal

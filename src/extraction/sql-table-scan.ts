@@ -177,9 +177,20 @@ export const SQL_RESERVED_TABLE_TOKENS: ReadonlySet<string> = new Set([
  * schema/table into separate groups) preserves byte-identity with the
  * three duplicates this module replaces, so every existing
  * regression test continues to apply without rewrites.
+ *
+ * Issue #335 (G2): the separator between the clause keyword and the
+ * identifier is any run of whitespace and opening parentheses, with at
+ * least one such character (`(?=[\s(])[\s(]*`). Access writes nested
+ * joins as `FROM ((A INNER JOIN B ON …) INNER JOIN C ON …)`, so the first
+ * table of almost every multi-join query sits after `(`; the old `\s+`
+ * separator could not cross it and that table got no edge. The lookahead
+ * keeps a glued token (`FROMA`) from reading as `FROM A`. A subquery
+ * (`FROM (SELECT …)`) still yields no row for the paren itself: the
+ * capture is `SELECT`, which the reserved-word list rejects, and the
+ * inner `FROM` is scanned on its own.
  */
 const TABLE_RE =
-  /\b(FROM|JOIN|INTO|UPDATE|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE)\s+((?:(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*)\.)?(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*))/giu;
+  /\b(FROM|JOIN|INTO|UPDATE|CREATE\s+TABLE|ALTER\s+TABLE|DROP\s+TABLE)(?=[\s(])[\s(]*((?:(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*)\.)?(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*))/giu;
 
 /**
  * Scan a SQL string for `FROM` / `JOIN` / `INTO` / `UPDATE` table

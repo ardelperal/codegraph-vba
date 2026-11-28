@@ -251,3 +251,68 @@ describe('scanSqlTables — empty / malformed input', () => {
     expect(scanSqlTables('   ')).toEqual([]);
   });
 });
+describe('scanSqlTables — table after an opening parenthesis (Issue #335 G2)', () => {
+  const tables = (sql: string) => scanSqlTables(sql).map((r) => r.table);
+
+  it('captures every table of an Access nested join `FROM ((A INNER JOIN B ON …) INNER JOIN C ON …)`', () => {
+    const rows = scanSqlTables(
+      'SELECT * FROM ((A INNER JOIN B ON A.x = B.x) INNER JOIN C ON B.y = C.y)',
+    );
+    expect(rows).toEqual([
+      { table: 'A', clause: 'FROM', access: 'read' },
+      { table: 'B', clause: 'JOIN', access: 'read' },
+      { table: 'C', clause: 'JOIN', access: 'read' },
+    ]);
+  });
+
+  it('captures the table after a single `FROM (` (the AGEDYS RowSource shape)', () => {
+    expect(
+      tables(
+        'SELECT TbProyectos.CODPROYECTOS FROM (TbFacturasPrincipal INNER JOIN TbNPedido ON TbFacturasPrincipal.NPedido = TbNPedido.NPEDIDO) INNER JOIN TbProyectos ON TbNPedido.CODPPD = TbProyectos.CODPROYECTOS',
+      ),
+    ).toEqual(['TbFacturasPrincipal', 'TbNPedido', 'TbProyectos']);
+  });
+
+  it('captures the table after `JOIN (`', () => {
+    expect(
+      tables('SELECT * FROM A INNER JOIN (B INNER JOIN C ON B.y = C.y) ON A.x = B.x'),
+    ).toEqual(['A', 'B', 'C']);
+  });
+
+  it('tolerates whitespace inside the parenthesis: `FROM ( A` and `FROM ( ( A`', () => {
+    expect(tables('SELECT * FROM ( A INNER JOIN B ON A.x = B.x)')).toEqual(['A', 'B']);
+    expect(
+      tables('SELECT * FROM ( ( A INNER JOIN B ON A.x = B.x ) INNER JOIN C ON B.y = C.y )'),
+    ).toEqual(['A', 'B', 'C']);
+  });
+
+  it('captures a bracketed table after `FROM ((`', () => {
+    expect(
+      tables('SELECT * FROM (([Order Details] INNER JOIN B ON 1=1) INNER JOIN C ON 1=1)'),
+    ).toEqual(['Order Details', 'B', 'C']);
+  });
+
+  it('a subquery `FROM (SELECT x FROM TbInner) AS q` yields TbInner and no SELECT/q table', () => {
+    expect(scanSqlTables('SELECT q.x FROM (SELECT x FROM TbInner) AS q')).toEqual([
+      { table: 'TbInner', clause: 'FROM', access: 'read' },
+    ]);
+  });
+
+  it('a subquery after `JOIN (` yields only its inner table', () => {
+    expect(
+      tables('SELECT * FROM A INNER JOIN (SELECT y FROM TbInner) AS q ON A.x = q.y'),
+    ).toEqual(['A', 'TbInner']);
+  });
+
+  it('a keyword glued to the identifier is still not a clause (`FROMA` is not `FROM A`)', () => {
+    expect(scanSqlTables('SELECT FROMA, JOINB FROM tblReal')).toEqual([
+      { table: 'tblReal', clause: 'FROM', access: 'read' },
+    ]);
+  });
+
+  it('keeps the DELETE write classification through a parenthesis', () => {
+    expect(scanSqlTables('DELETE FROM (tblOld)')).toEqual([
+      { table: 'tblOld', clause: 'FROM', access: 'write' },
+    ]);
+  });
+});

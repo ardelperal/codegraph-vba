@@ -187,7 +187,7 @@ describe('VBA member access edges (#334)', () => {
     expect(callerNames(cg, fn(cg, 'Otra.Registrar'))).toEqual(['LlamaOtra']);
   });
 
-  it('G2: an untyped receiver is never joined to a class by name; it stays a marked unresolved stub', async () => {
+  it('G2: an untyped receiver is never joined to a class by name; it stays a failed unresolved reference', async () => {
     const cg = await buildProject(FILES);
     expect(callerNames(cg, fn(cg, 'Anexo.Registrar'))).not.toContain('SinTipo');
     expect(callerNames(cg, fn(cg, 'Otra.Registrar'))).not.toContain('SinTipo');
@@ -264,5 +264,97 @@ describe('VBA member access edges (#334)', () => {
       .map((r) => r.node)
       .filter((n) => n.qualifiedName === 'Campo.Valor');
     expect(stubs).toEqual([]);
+  });
+});
+
+describe('VBA member access edges (#334) — review follow-ups', () => {
+  const IDX = cls('Contador', [
+    'Public Property Get Idx() As Long', 'End Property',
+    'Public Property Let Idx(ByVal v As Long)', 'End Property',
+  ]);
+
+  it('a `For` loop counter that is a member access is a let write', async () => {
+    const cg = await buildProject({
+      'src/classes/Contador.cls': IDX,
+      'src/modules/Bucle.bas': [
+        'Attribute VB_Name = "Bucle"', 'Option Explicit',
+        'Public Sub Explicito(ByVal a As Contador)', '    For a.Idx = 1 To 3', '    Next', 'End Sub',
+        'Public Sub ConWith(ByVal a As Contador)', '    With a', '        For .Idx = 1 To 3', '        Next', '    End With', 'End Sub',
+        '',
+      ].join('\n'),
+    });
+    expect(callerNames(cg, fn(cg, 'Contador.Idx', 'let'))).toEqual(['ConWith', 'Explicito']);
+    expect(callerNames(cg, fn(cg, 'Contador.Idx', 'get'))).toEqual([]);
+  });
+
+  it('the column of a member access after a `:` is relative to the line', async () => {
+    const line = '    a.Idx = 1: Debug.Print a.Idx';
+    const cg = await buildProject({
+      'src/classes/Contador.cls': IDX,
+      'src/modules/Dos.bas': [
+        'Attribute VB_Name = "Dos"', 'Option Explicit',
+        'Public Sub Dos(ByVal a As Contador)', line, 'End Sub',
+        'Public Sub Cond(ByVal a As Contador)', '    If a.Idx > 0 Then Debug.Print 1', 'End Sub',
+        '',
+      ].join('\n'),
+    });
+    const getCols = edgesInto(cg, fn(cg, 'Contador.Idx', 'get')).map((e) => e.column).sort();
+    expect(getCols).toEqual([line.lastIndexOf('a.Idx'), '    If a.Idx'.indexOf('a.Idx')].sort());
+    expect(edgesInto(cg, fn(cg, 'Contador.Idx', 'let')).map((e) => e.column)).toEqual([4]);
+  });
+
+  it('a typed method call used as a statement and as a read on different lines yields one edge row', async () => {
+    const cg = await buildProject({
+      'src/classes/Otra.cls': OTRA,
+      'src/modules/Usa.bas': [
+        'Attribute VB_Name = "Usa"', 'Option Explicit',
+        'Public Sub DosLineas()', '    Dim o As New Otra', '    Dim x As String',
+        '    o.Registrar', '    x = o.Registrar', 'End Sub',
+        'Public Sub UnaLinea()', '    Dim o As New Otra', '    Dim x As String',
+        '    x = o.Registrar()', 'End Sub',
+        '',
+      ].join('\n'),
+    });
+    const registrar = fn(cg, 'Otra.Registrar');
+    const rows = edgesInto(cg, registrar);
+    const bySource = (name: string) => {
+      const src = cg
+        .searchNodes(name, { languages: ['vba'], kinds: ['function'] })
+        .find((r) => r.node.name === name)!.node;
+      return rows.filter((e) => e.source === src.id);
+    };
+    expect(bySource('DosLineas')).toHaveLength(1);
+    const una = bySource('UnaLinea');
+    expect(una).toHaveLength(1);
+    expect((una[0]!.metadata as Record<string, unknown> | undefined)?.stub).not.toBe(true);
+  });
+});
+
+describe('VBA member access edges (#334) — statement shapes', () => {
+  const VAL = cls('Clase3', [
+    'Public Property Get Valor() As String', 'End Property',
+    'Public Property Let Valor(ByVal v As String)', 'End Property',
+  ]);
+  const MOD = ['Attribute VB_Name = "Mod5"', 'Option Explicit',
+    'Public Sub Foo(p As String)', 'End Sub',
+    'Public Sub Cmp(ByVal a As Clase3)', '    If a.Valor = "1" Then', '    End If', 'End Sub',
+    'Public Sub Asg(ByVal a As Clase3)', '    Dim x As String', '    x = a.Valor', 'End Sub',
+    'Public Sub Named(ByVal a As Clase3)', '    Foo p:=a.Valor', 'End Sub',
+    'Public Sub Cont(ByVal a As Clase3)', '    Dim x As String', '    x = _', '        a.Valor', 'End Sub',
+    'Public Sub Brk(ByVal a As Clase3)', '    Debug.Print [a].Valor', 'End Sub',
+    'Public Sub Cmt(ByVal a As Clase3)', "    Debug.Print 1 ' a.Valor", 'End Sub',
+    'Public Sub MeBas()', '    Debug.Print Me.Valor', 'End Sub',
+    'Public Sub NoLeak()', '    Debug.Print a.Valor', 'End Sub',
+    'Public Sub IfElse(ByVal a As Clase3, ByVal b As Boolean)', '    If b Then a.Valor = "1" Else a.Valor = "2"', 'End Sub',
+    'Public Sub Lbl(ByVal a As Clase3)', 'lbl: a.Valor = "x"', 'End Sub',
+    'Public Sub LetKw(ByVal a As Clase3)', '    Let a.Valor = "x"', 'End Sub',
+    'Public Sub CaseColon(ByVal a As Clase3)', '    Select Case a.Valor', '        Case "x": a.Valor = "y"', '    End Select', 'End Sub',
+    '',
+  ].join('\n');
+
+  it('reads in conditions/RHS/named args/continuations are get; writes are let; comments, Me in .bas and undeclared receivers give nothing', async () => {
+    const cg = await buildProject({ 'src/classes/Clase3.cls': VAL, 'src/modules/Mod5.bas': MOD });
+    expect(callerNames(cg, fn(cg, 'Clase3.Valor', 'get'))).toEqual(['Asg', 'Brk', 'CaseColon', 'Cmp', 'Cont', 'Named']);
+    expect(callerNames(cg, fn(cg, 'Clase3.Valor', 'let'))).toEqual(['CaseColon', 'IfElse', 'Lbl', 'LetKw']);
   });
 });

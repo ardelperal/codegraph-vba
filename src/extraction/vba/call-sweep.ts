@@ -189,8 +189,9 @@ export const RULES: readonly VbaExtractionRule<unknown>[] = [
       );
       if (meField) {
         const field = meField[1] ?? meField[2] ?? '';
-        ctx.vbaWithStack.push(ctx.lookupModuleVarType(field) ? field : '');
-        return { receiver: field };
+        const subject = ctx.lookupModuleVarType(field) ? field : '';
+        ctx.vbaWithStack.push(subject);
+        return subject ? { receiver: subject } : null;
       }
       ctx.vbaWithStack.push(receiver ? (chain ? chain[0] : receiver) : '');
       if (!receiver) return null;
@@ -410,7 +411,16 @@ export function createCallsAndSqlClassifier(
           ? null
           : singleLineIfCondition(stmtScanLine);
         if (ifCondition) {
-          scanMemberAccess(ctx, ifCondition, stack[stack.length - 1]!, lineNum, memberWithReceiver);
+          // The condition text starts at the line's first non-blank.
+          const conditionColumn = stmtScanLine.length - stmtScanLine.trimStart().length;
+          scanMemberAccess(
+            ctx,
+            ifCondition,
+            stack[stack.length - 1]!,
+            lineNum,
+            memberWithReceiver,
+            conditionColumn,
+          );
         }
             for (const clauseLine of clauseLines) {
               const caller = stack[stack.length - 1]!;

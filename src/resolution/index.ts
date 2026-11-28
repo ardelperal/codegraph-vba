@@ -32,6 +32,7 @@ import { isRuntimeObject, classifyVbaReferenceAsRuntime } from './vba-runtime-ob
 import { normalizeAccessObjectName } from './vba-access-object-name';
 import { generateNodeId } from '../extraction/tree-sitter-helpers';
 import { isExactVbaFilesystemStatementReference } from '../extraction/vba/filesystem-statements';
+import { accessorMatches } from '../extraction/vba/calls';
 
 /**
  * Outcome of resolving a single VBA call-stub (issue #110). Recorded on the
@@ -2392,12 +2393,9 @@ export class ReferenceResolver {
     // Issue #334: a member-access stub carries the accessor it touches.
     // `get` accepts a `Property Get` or a plain Sub/Function; `let`/`set`
     // accept only their own accessor, so a write never lands on the Get.
-    const access = stub.metadata?.access;
-    const matchesAccess = (n: Node): boolean => {
-      if (access !== 'get' && access !== 'let' && access !== 'set') return true;
-      const accessor = n.metadata?.accessor;
-      return access === 'get' ? accessor === undefined || accessor === 'get' : accessor === access;
-    };
+    const memberAccess = isVbaMemberAccessStub(stub);
+    const matchesAccess = (n: Node): boolean =>
+      !memberAccess || accessorMatches(stub.metadata?.access, n.metadata?.accessor);
     const isRealCandidate = (n: Node) =>
       n.id !== stub.id &&
       !stubIds.has(n.id) &&

@@ -25,6 +25,37 @@ import { VbaExtractorContext, ProcInfo } from './context';
 const CALL_RE =
   /(?<![\w.])(?:\[([^\]]+)\]|(\p{L}[\p{L}\p{N}_]*))(?:\.(?:\[([^\]]+)\]|(\p{L}[\p{L}\p{N}_]*)))?\s*\(/gu;
 
+/**
+ * The `callDedupe` key for one call/member-access edge. Every emitter in this
+ * file builds its key here so a paren call, a statement call and a member
+ * read of the same `qualified` target on the same line share one key. A
+ * `get` read has no suffix (it IS a call of the getter or method); `let` and
+ * `set` writes are told apart so a read and a write on one line both land.
+ */
+export function callDedupeKey(
+  callerName: string,
+  qualified: string,
+  lineNum: number,
+  access?: MemberAccessKind,
+): string {
+  const suffix = access === 'let' || access === 'set' ? `:${access}` : '';
+  return `${callerName}->${qualified}@${lineNum}${suffix}`;
+}
+
+/**
+ * Issue #334: whether a procedure with `accessor` (`metadata.accessor`:
+ * undefined for a Sub/Function, else `get`/`let`/`set`) satisfies a member
+ * access of kind `access`. `get` accepts a `Property Get` or a plain
+ * Sub/Function; `let`/`set` accept only their own accessor; no access (an
+ * ordinary call) accepts everything. Shared by the same-file `Me` path and
+ * the post-extraction stub resolver.
+ */
+export function accessorMatches(access: unknown, accessor: unknown): boolean {
+  if (access === 'get') return accessor === undefined || accessor === 'get';
+  if (access === 'let' || access === 'set') return accessor === access;
+  return true;
+}
+
 const RAISE_EVENT_RE = /\bRaiseEvent\s+(\p{L}[\p{L}\p{N}_]*)\b/giu;
 
 export function scanRaiseEvents(
@@ -203,7 +234,7 @@ export function scanCallSites(
       if (isRuntimeObject(receiverType)) continue;
       const qualified = `${receiverType}.${member}`;
       // Avoid emitting duplicate edges for the same call (within a line).
-      const dedupeKey = `${from.name}->${qualified}@${lineNum}`;
+      const dedupeKey = callDedupeKey(from.name, qualified, lineNum);
       if (ctx.callDedupe.has(dedupeKey)) continue;
       ctx.callDedupe.add(dedupeKey);
 
@@ -457,7 +488,7 @@ export function emitQualifiedStatementCallEdge(
   // on this path before, and none is emitted now.
   if (isRuntimeObject(receiverType)) return;
   const qualified = `${receiverType}.${member}`;
-  const dedupeKey = `${caller.name}->${qualified}@${lineNum}`;
+  const dedupeKey = callDedupeKey(caller.name, qualified, lineNum);
   if (ctx.callDedupe.has(dedupeKey)) return;
   ctx.callDedupe.add(dedupeKey);
 
@@ -578,14 +609,15 @@ export function singleLineIfCondition(line: string): string | null {
 /**
  * Issue #334: classify one member access inside a statement clause. A write
  * is the clause's assignment target: `recv.Prop = v` / `Let recv.Prop = v`
- * (`let`) or `Set recv.Prop = o` (`set`). Everything else — the right-hand
+ * (`let`), a `For recv.Prop = a To b` loop counter (`let`) or
+ * `Set recv.Prop = o` (`set`). Everything else — the right-hand
  * side, an argument, a condition, a concatenation, the first segment of a
  * longer chain (`a.Hijo.X = 1` reads `Hijo`) — is a read (`get`).
  */
 function classifyMemberAccess(clause: string, start: number, end: number): MemberAccessKind {
   if (!/^\s*=(?![=<>])/.test(clause.slice(end))) return 'get';
   const prefix = clause.slice(0, start).trim();
-  if (prefix === '' || /^Let$/i.test(prefix)) return 'let';
+  if (prefix === '' || /^(?:Let|For)$/i.test(prefix)) return 'let';
   if (/^Set$/i.test(prefix)) return 'set';
   return 'get';
 }
@@ -613,7 +645,7 @@ function findSameFileAccessor(
   return bucket.find((proc) => {
     const node = ctx.functionNodeByStartLine.get(proc.startLine);
     const accessor = (node?.metadata as Record<string, unknown> | undefined)?.accessor;
-    return access === 'get' ? accessor === undefined || accessor === 'get' : accessor === access;
+    return accessorMatches(access, accessor);
   });
 }
 
@@ -639,7 +671,7 @@ function emitMemberAccess(
     const sourceId = ctx.findOrCreateFunctionNodeId(from);
     const targetId = ctx.findOrCreateFunctionNodeId(proc);
     if (sourceId === targetId) return;
-    const dedupeKey = `${from.name}->${proc.qualifiedName}@${lineNum}${access === 'get' ? '' : `:${access}`}`;
+    const dedupeKey = callDedupeKey(from.name, proc.qualifiedName, lineNum, access);
     if (ctx.callDedupe.has(dedupeKey)) return;
     ctx.callDedupe.add(dedupeKey);
     ctx.edges.push({
@@ -663,7 +695,7 @@ function emitMemberAccess(
   const receiverType = ctx.resolveReceiverType(receiver);
   if (isRuntimeObject(receiverType)) return;
   const qualified = `${receiverType}.${member}`;
-  const dedupeKey = `${from.name}->${qualified}@${lineNum}${access === 'get' ? '' : `:${access}`}`;
+  const dedupeKey = callDedupeKey(from.name, qualified, lineNum, access);
   if (ctx.callDedupe.has(dedupeKey)) return;
   ctx.callDedupe.add(dedupeKey);
 
@@ -710,6 +742,9 @@ function emitMemberAccess(
  * `callDedupe` keys suppress a second edge for a call they already emitted.
  * `clause` is string-masked and comment-free. `withReceiver` is the active
  * `With` subject for receiver-less `.Member` (empty/undefined: none).
+ * `baseColumn` is where `clause` starts on its line: edge columns are
+ * `baseColumn` plus the offset inside `clause`, never the offset inside a
+ * `:`-split sub-statement.
  */
 export function scanMemberAccess(
   ctx: VbaExtractorContext,
@@ -717,9 +752,13 @@ export function scanMemberAccess(
   from: ProcInfo,
   lineNum: number,
   withReceiver: string | undefined,
+  baseColumn = 0,
 ): void {
   // `:=` is a named argument, every other `:` separates statements.
+  let stmtOffset = 0;
   for (const stmt of clause.split(/:(?!=)/)) {
+    const stmtColumn = baseColumn + stmtOffset;
+    stmtOffset += stmt.length + 1;
     if (!stmt.trim()) continue;
     MEMBER_ACCESS_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -729,7 +768,7 @@ export function scanMemberAccess(
       if (!receiver || !member) continue;
       if (CALL_KEYWORD_BLACKLIST.has(member)) continue;
       const access = classifyMemberAccess(stmt, m.index, m.index + m[0].length);
-      emitMemberAccess(ctx, from, receiver, member, access, lineNum, m.index);
+      emitMemberAccess(ctx, from, receiver, member, access, lineNum, stmtColumn + m.index);
     }
     if (!withReceiver) continue;
     WITH_MEMBER_ACCESS_RE.lastIndex = 0;
@@ -737,7 +776,7 @@ export function scanMemberAccess(
       const member = m[1] ?? m[2] ?? '';
       if (!member || CALL_KEYWORD_BLACKLIST.has(member)) continue;
       const access = classifyMemberAccess(stmt, m.index, m.index + m[0].length);
-      emitMemberAccess(ctx, from, withReceiver, member, access, lineNum, m.index);
+      emitMemberAccess(ctx, from, withReceiver, member, access, lineNum, stmtColumn + m.index);
     }
   }
 }

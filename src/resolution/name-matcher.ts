@@ -613,6 +613,15 @@ export function matchByQualifiedName(
 }
 
 /**
+ * Characters that may sit right before a qualified-name segment:
+ *  - `.`  VBA (and every dotted language): `Module.Proc`, `Class.Member`;
+ *  - `:`  the tail of a `::` scope (C++, Rust, PHP, Ruby): `ns::C::m`;
+ *  - `/` and `\`  path-like qualified names (file- or package-scoped symbols);
+ *  - `#`  member-qualified names (`Class#method`).
+ */
+const QUALIFIED_SEGMENT_SEPARATORS: ReadonlySet<string> = new Set(['.', ':', '/', '\\', '#']);
+
+/**
  * Issue #334: `qualifiedName` ends with `reference` on a segment boundary.
  * A bare `endsWith` let the VBA reference `a.Registrar` match
  * `Otra.Registrar` ("Otr" + "a.Registrar"), linking a call to an unrelated
@@ -623,7 +632,7 @@ export function endsWithQualifiedSegment(qualifiedName: string, reference: strin
   if (qualifiedName === reference) return true;
   if (!qualifiedName.endsWith(reference)) return false;
   const before = qualifiedName.charAt(qualifiedName.length - reference.length - 1);
-  return before === '.' || before === ':' || before === '/' || before === '\\' || before === '#';
+  return QUALIFIED_SEGMENT_SEPARATORS.has(before);
 }
 
 /**

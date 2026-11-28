@@ -590,7 +590,14 @@ export function matchByQualifiedName(
   const lastName = parts[parts.length - 1];
   if (lastName) {
     const partialCandidates = keepForRef(context.getNodesByName(lastName))
-      .filter((candidate) => candidate.qualifiedName.endsWith(ref.referenceName));
+      .filter((candidate) =>
+        // Issue #334: VBA member refs need a segment boundary; other
+        // languages keep the loose suffix (Expo's `Haptics.fn` must still
+        // reach `ExpoHaptics.fn`).
+        ref.language === 'vba'
+          ? endsWithQualifiedSegment(candidate.qualifiedName, ref.referenceName)
+          : candidate.qualifiedName.endsWith(ref.referenceName),
+      );
     const chosen = preferCallSiteFile(partialCandidates, ref.filePath)[0];
     if (chosen) {
       return {
@@ -603,6 +610,20 @@ export function matchByQualifiedName(
   }
 
   return null;
+}
+
+/**
+ * Issue #334: `qualifiedName` ends with `reference` on a segment boundary.
+ * A bare `endsWith` let the VBA reference `a.Registrar` match
+ * `Otra.Registrar` ("Otr" + "a.Registrar"), linking a call to an unrelated
+ * class. The character before the suffix must be a separator. Applied to
+ * VBA references only: other languages rely on the loose suffix.
+ */
+export function endsWithQualifiedSegment(qualifiedName: string, reference: string): boolean {
+  if (qualifiedName === reference) return true;
+  if (!qualifiedName.endsWith(reference)) return false;
+  const before = qualifiedName.charAt(qualifiedName.length - reference.length - 1);
+  return before === '.' || before === ':' || before === '/' || before === '\\' || before === '#';
 }
 
 /**

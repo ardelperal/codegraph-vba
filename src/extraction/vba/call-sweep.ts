@@ -171,8 +171,17 @@ export const RULES: readonly VbaExtractionRule<unknown>[] = [
     requires: 'inside-procedure',
     emit: (m, ctx) => {
       const receiver = normalizeWithReceiver(m[1] ?? '');
+      // Issue #334: always push a frame so `End With` pops the frame it
+      // opened. A receiver that cannot be named (`With .Hijo`, a runtime
+      // object) pushes the empty string, which reads as "no receiver": its
+      // `.Member` lines must not be attributed to the enclosing `With`.
+      // A dotted receiver (`With a.Hijo`) is not the type of `a` either:
+      // keep the whole chain so it never resolves as a typed local.
+      const chain = /^(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*)(?:\.(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*))+/u.exec(
+        (m[1] ?? '').trim(),
+      );
+      ctx.vbaWithStack.push(receiver ? (chain ? chain[0] : receiver) : '');
       if (!receiver) return null;
-      ctx.vbaWithStack.push(receiver);
       return { receiver };
     },
   }),

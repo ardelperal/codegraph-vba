@@ -9,6 +9,7 @@ import { generateNodeId } from '../tree-sitter-helpers';
 import { PRIMITIVE_TYPES, PROC_RE, PROCEDURE_END_RE } from './constants';
 import { VbaClassifier, VbaExtractorContext } from './context';
 import { defineRule, runRules, VbaExtractionRule } from './rules';
+import { parseSignature } from './signature';
 
 /**
  * Check that a line is a variable declaration and NOT a Sub/Function/
@@ -552,6 +553,21 @@ export function createDimsClassifier(): VbaClassifier {
         // does, so the names are registered on the same shadow bucket.
         for (const paramName of parseParameterNames(line)) {
           ctx.declareProcLocalName(ctx.currentVarTypeProcKey, paramName);
+        }
+        // Issue #334: a typed parameter (`ByRef a As Anexo`) types its
+        // receiver for the whole body, exactly like `Dim a As Anexo`, so
+        // `a.Member` and `With a` resolve to the parameter's class instead
+        // of staying an unknown receiver.
+        const signature = parseSignature(line, (procStart.index ?? 0) + procStart[0].length);
+        for (const param of signature.params) {
+          if (!param.name || !param.type) continue;
+          const dot = param.type.indexOf('.');
+          ctx.setLocalVarTypeInScope(ctx.currentVarTypeProcKey, param.name, {
+            outer: dot > 0 ? param.type.slice(0, dot) : param.type,
+            qualified: dot > 0,
+            variableName: param.name,
+            isArray: param.isArray,
+          });
         }
       } else if (PROCEDURE_END_RE.test(line) && stack.length > 0) {
         stack.pop();

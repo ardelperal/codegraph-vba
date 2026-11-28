@@ -232,6 +232,24 @@ describe('VBA member access edges (#334)', () => {
     expect((edgesInto(cg, hijoSet)[0]!.metadata as Record<string, unknown>).access).toBe('set');
   });
 
+  it('G1/G3: `With Me.Field` uses the type of a module-level field', async () => {
+    const cg = await buildProject({
+      ...FILES,
+      'src/classes/AnexoOperaciones.cls': cls('AnexoOperaciones', [
+        'Public Anexo As Anexo',
+        'Public Function Registrar() As String',
+        '    With Me.Anexo',
+        '        .Nombre = .IDCalc',
+        '    End With',
+        'End Function',
+      ]),
+    });
+    const idCalc = fn(cg, 'Anexo.IDCalc');
+    expect(callerNames(cg, idCalc)).toContain('Registrar');
+    const nombreLet = fn(cg, 'Anexo.Nombre', 'let');
+    expect(callerNames(cg, nombreLet)).toContain('Registrar');
+  });
+
   it('member access to a public field or unknown member leaves no stub node behind', async () => {
     const cg = await buildProject({
       'src/classes/Campo.cls': cls('Campo', ['Public Valor As Long']),

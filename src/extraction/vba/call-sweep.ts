@@ -182,6 +182,16 @@ export const RULES: readonly VbaExtractionRule<unknown>[] = [
       const chain = /^(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*)(?:\.(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*))+/u.exec(
         (m[1] ?? '').trim(),
       );
+      // `With Me.Field` reads a member of the current class: when `Field` is
+      // a module-level variable, its declared type is the With subject.
+      const meField = /^Me\s*\.\s*(?:\[([^\]]+)\]|(\p{L}[\p{L}\p{N}_]*))\s*$/iu.exec(
+        (m[1] ?? '').trim(),
+      );
+      if (meField) {
+        const field = meField[1] ?? meField[2] ?? '';
+        ctx.vbaWithStack.push(ctx.lookupModuleVarType(field) ? field : '');
+        return { receiver: field };
+      }
       ctx.vbaWithStack.push(receiver ? (chain ? chain[0] : receiver) : '');
       if (!receiver) return null;
       return { receiver };

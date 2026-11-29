@@ -25,8 +25,22 @@ import * as os from 'os';
 import * as path from 'path';
 import { CodeGraph } from '../src';
 import { codeGraphDirName } from '../src/directory';
+import { EXTRACTION_VERSION } from '../src/extraction/extraction-version';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
+const PREVIOUS_EXTRACTION_VERSION = EXTRACTION_VERSION - 1;
+
+/** Stamp the index as built by an engine with the given extraction version. */
+function stampExtractionVersion(dir: string, version: number): void {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(dir, codeGraphDirName(), 'codegraph.db'));
+  db.prepare(
+    "INSERT INTO project_metadata (key, value, updated_at) VALUES ('indexed_with_extraction_version', ?, 0) " +
+      'ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  ).run(String(version));
+  db.close();
+}
 
 function runStatusHuman(cwd: string): string {
   return execFileSync(process.execPath, [BIN, 'status'], {
@@ -84,18 +98,11 @@ describe('codegraph status — human-readable prose (#193)', () => {
     await cg.indexAll();
     cg.close();
 
-    // Simulate an index built by the previous engine (constant 26). The bumped
-    // binary (constant 27) must surface the mismatch in the human-readable
+    // Simulate an index built by the previous engine (EXTRACTION_VERSION - 1).
+    // The current binary must surface the mismatch in the human-readable
     // prose as a re-index recommendation, NOT as a healthy "No source changes
     // detected" line.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { DatabaseSync } = require('node:sqlite');
-    const db = new DatabaseSync(path.join(tempDir, codeGraphDirName(), 'codegraph.db'));
-    db.prepare(
-      "INSERT INTO project_metadata (key, value, updated_at) VALUES ('indexed_with_extraction_version', '26', 0) " +
-        "ON CONFLICT(key) DO UPDATE SET value = '26'"
-    ).run();
-    db.close();
+    stampExtractionVersion(tempDir, PREVIOUS_EXTRACTION_VERSION);
 
     const out = runStatusHuman(tempDir);
     expect(out).not.toContain('Index is up to date');
@@ -109,22 +116,15 @@ describe('codegraph status — human-readable prose (#193)', () => {
     await cg.indexAll();
     cg.close();
 
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { DatabaseSync } = require('node:sqlite');
-    const db = new DatabaseSync(path.join(tempDir, codeGraphDirName(), 'codegraph.db'));
-    db.prepare(
-      "INSERT INTO project_metadata (key, value, updated_at) VALUES ('indexed_with_extraction_version', '26', 0) " +
-        "ON CONFLICT(key) DO UPDATE SET value = '26'"
-    ).run();
-    db.close();
+    stampExtractionVersion(tempDir, PREVIOUS_EXTRACTION_VERSION);
 
     const json = runStatusJson(tempDir);
     const index = json.index as Record<string, unknown>;
     expect(index.reindexRecommended).toBe(true);
     expect(Array.isArray(index.reindexReasons)).toBe(true);
     expect((index.reindexReasons as string[])).toContain('extraction-version');
-    expect(index.builtWithExtractionVersion).toBe(26);
-    expect(index.currentExtractionVersion).toBe(27);
+    expect(index.builtWithExtractionVersion).toBe(PREVIOUS_EXTRACTION_VERSION);
+    expect(index.currentExtractionVersion).toBe(EXTRACTION_VERSION);
   });
 
   it('a fresh full index keeps the JSON reindexReasons empty and reindexRecommended=false (#193 must not touch the JSON contract)', async () => {

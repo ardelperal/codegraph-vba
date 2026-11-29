@@ -23,11 +23,13 @@ import {
 } from '../src/mcp/daemon-registry';
 import { ProxyReleaseCoordinator, ProxyRequestBarrier } from '../src/mcp/proxy';
 import { getStaticTools, ToolHandler } from '../src/mcp/tools';
+import { CodeGraph } from '../src';
 
 function project(parent: string, name: string): string {
   const root = path.join(parent, name);
-  fs.mkdirSync(path.join(root, '.codegraph'), { recursive: true });
-  fs.writeFileSync(path.join(root, '.codegraph', 'codegraph.db'), '');
+  fs.mkdirSync(root, { recursive: true });
+  // A real index: since upstream #1895 an empty codegraph.db is not "initialized".
+  CodeGraph.initSync(root).close();
   return fs.realpathSync(root);
 }
 

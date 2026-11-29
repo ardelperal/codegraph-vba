@@ -14,6 +14,10 @@
  * Defined as a runtime-iterable `as const` array so the same source
  * of truth backs both the TS type and any runtime validation
  * (e.g. the search query parser).
+ *
+ * The ARRAY ORDER is part of the native kernel's wire contract (kinds cross
+ * the boundary as indexes — see src/extraction/kernel/layout.ts); append new
+ * kinds, never reorder.
  */
 export const NODE_KINDS = [
   'file',
@@ -31,10 +35,6 @@ export const NODE_KINDS = [
   'constant',
   'enum',
   'enum_member',
-  'event',
-  'type',
-  'type_member',
-  'declare',
   'type_alias',
   'namespace',
   'parameter',
@@ -42,6 +42,18 @@ export const NODE_KINDS = [
   'export',
   'route',
   'component',
+  'union',
+  // --- VBA fork kinds: APPENDED after upstream's (kernel wire order; the
+  // kernel loader accepts a kernel table that is a prefix of this one). Future
+  // upstream kinds go before this block, never between upstream kinds. ---
+  // VBA roadmap declaration nodes (`Event`, `Type`, its members, `Declare`).
+  // Before the v1.6.5 sync these sat between 'enum_member' and 'type_alias';
+  // they moved here so upstream's indexes stay intact. Kinds are stored as
+  // strings in SQLite, so the move changes no stored data.
+  'event',
+  'type',
+  'type_member',
+  'declare',
   // 'query' — a saved Access/SQL query (Dysflow `queries/*.sql`). The data
   // layer of an Access app; emits `references` edges to the tables it names.
   'query',
@@ -83,21 +95,40 @@ export const NODE_KINDS = [
 export type NodeKind = (typeof NODE_KINDS)[number];
 
 /**
- * Types of edges (relationships) between nodes
+ * The docstring both engines give a Java record's implicit component accessor
+ * (languages/java.ts, codegraph-kernel/src/java.rs). The resolver reaches one
+ * only through what types its receiver, never by a name-only guess.
  */
-export type EdgeKind =
-  | 'contains'        // Parent contains child (file→class, class→method)
-  | 'calls'           // Function/method calls another
-  | 'imports'         // File imports from another
-  | 'exports'         // File exports a symbol
-  | 'extends'         // Class/interface extends another
-  | 'implements'      // Class implements interface
-  | 'references'      // Generic reference to another symbol
-  | 'type_of'         // Variable/parameter has type
-  | 'returns'         // Function returns type
-  | 'instantiates'    // Creates instance of class
-  | 'overrides'       // Method overrides parent method
-  | 'decorates'       // Decorator applied to symbol
+export const IMPLICIT_RECORD_ACCESSOR_DOC = 'Implicit record component accessor';
+
+/**
+ * Types of edges (relationships) between nodes.
+ *
+ * Runtime-iterable like NODE_KINDS. The ARRAY ORDER is part of the native
+ * kernel's wire contract (kinds cross the boundary as indexes — see
+ * src/extraction/kernel/layout.ts); append new kinds, never reorder.
+ *
+ * VBA fork: the fork's kinds are APPENDED after upstream's, so every index
+ * the kernel knows keeps its meaning; the kernel loader accepts a kernel
+ * table that is a prefix of this one (it never emits the VBA kinds — VBA is
+ * not a kernel language). Future upstream kinds go BEFORE the VBA block
+ * (the VBA block shifts), never between upstream kinds.
+ */
+export const EDGE_KINDS = [
+  'contains',        // Parent contains child (file→class, class→method)
+  'calls',           // Function/method calls another
+  'imports',         // File imports from another
+  'exports',         // File exports a symbol
+  'extends',         // Class/interface extends another
+  'implements',      // Class implements interface
+  'references',      // Generic reference to another symbol
+  'type_of',         // Variable/parameter has type
+  'returns',         // Function returns type
+  'instantiates',    // Creates instance of class
+  'overrides',       // Method overrides parent method
+  'decorates',       // Decorator applied to symbol
+  'navigates',       // Navigates to a screen/route (Expo Router `router.push('/x')`)
+  // --- VBA fork kinds (appended; see above) ---
   // --- VBA form-control modeling (added 2026-06-29, Phase B1) ---
   // 'event-handler' — synthesized from a `<Control>_<Event>` handler Sub
   // in a `.cls` to the matching `form-instance-control` node in the
@@ -112,12 +143,12 @@ export type EdgeKind =
   // module. Carries `metadata.targetReportName`. Symmetric to
   // `opens-form` (different edge kind, different stub kind, different
   // qualifiedName prefix `Report_<Name>` vs `Form_<Name>`).
-  | 'event-handler'
-  | 'opens-form'
-  | 'opens-report'
-  | 'raises-event'
-  | 'subscribes-event'
-  | 'type-member'
+  'event-handler',
+  'opens-form',
+  'opens-report',
+  'raises-event',
+  'subscribes-event',
+  'type-member',
   // --- VBA error handling (added 2026-09-03, issue #263 / task E6) ---
   // 'handles-error' — `On Error GoTo <label>` modeled as an edge from the
   // procedure issuing it to the `label` node it routes errors to. Carries
@@ -128,7 +159,10 @@ export type EdgeKind =
   // A plain `GoTo <label>` jump is NOT this kind — it reuses the generic
   // `references` kind tagged `synthesizedBy: 'vba-goto'`, because a jump is
   // not an error-handling fact and does not deserve a kind of its own.
-  | 'handles-error';
+  'handles-error',
+] as const;
+
+export type EdgeKind = (typeof EDGE_KINDS)[number];
 
 /**
  * Supported programming languages. See NODE_KINDS for why this is a
@@ -337,6 +371,55 @@ export interface FileRecord {
 
   /** Any extraction errors */
   errors?: ExtractionError[];
+
+  /**
+   * Tool-generated source, decided at index time from the filename
+   * convention OR a generation banner in the file's header (see
+   * extraction/generated-detection.ts). A relevance hint for ranking, not a
+   * hard filter. Absent on indexes built before schema v9 — treat
+   * `undefined` as "content signal unknown, fall back to the path check".
+   */
+  generated?: boolean;
+}
+
+/**
+ * Files found against files that yielded symbols, by language, for `status`.
+ * `GraphStats.filesByLanguage` counts files by what they are, so on its own it
+ * reads the same for a language that parsed and one that yielded nothing.
+ */
+export interface LanguageCoverage {
+  /**
+   * Files that yielded a symbol, for the languages expected to. A language
+   * tracked at file level (yaml, most xml) has no entry: nothing is missing.
+   */
+  parsedFilesByLanguage: Partial<Record<Language, number>>;
+  /** Languages expected to yield symbols that have files, none of which did. */
+  unparsedLanguages: Language[];
+}
+
+/**
+ * Indexed files whose symbols are missing even though their content hash is
+ * current — what a hash comparison alone calls "up to date" (#2336). Paths are
+ * project-relative and sorted.
+ */
+export interface IndexHealth {
+  /**
+   * Files `sync` re-indexes: stored while their grammar could not load (#2335)
+   * or stored with no nodes and no recorded reason (#1541).
+   */
+  needsReindex: string[];
+  /**
+   * Files with a recorded parse error and no symbols from it. Deterministic:
+   * they stay this way until the file (or the parser) changes.
+   */
+  parseErrors: string[];
+  /**
+   * Source files over the size limit (`MAX_SOURCE_FILE_SIZE_BYTES`): tracked,
+   * never parsed, so the graph holds none of their symbols. Empty on purpose,
+   * and nothing to repair, but reported: a search, a caller list or an impact
+   * report says nothing of what is in them, and silence reads as "not there".
+   */
+  oversize: { path: string; size: number }[];
 }
 
 // =============================================================================
@@ -361,6 +444,23 @@ export interface ExtractionResult {
 
   /** Extraction duration in milliseconds */
   durationMs: number;
+
+  /**
+   * Deferred-decode transport (native kernel, bulk-index path): when present,
+   * `nodes`/`edges`/`unresolvedReferences` are EMPTY and the file's tables
+   * ride as flat buffers to be decoded at the store boundary (the store
+   * worker), so the MAIN thread never materializes per-node objects.
+   * `kernelCounts` carries the table sizes for bookkeeping. Decode into a
+   * plain result with `materializeKernelResult` (src/extraction/kernel).
+   */
+  kernelBuffers?: {
+    meta: Uint8Array;
+    nodes: Uint8Array;
+    edges: Uint8Array;
+    refs: Uint8Array;
+    arena: Uint8Array;
+  };
+  kernelCounts?: { nodes: number; edges: number; refs: number };
 }
 
 /**
@@ -437,31 +537,12 @@ export type ReferenceKind = EdgeKind | 'function_ref' | 'qualified-call' | 'prop
  * consumer's SQL filter still works after resolution.
  */
 export function isEdgeKindLiteral(value: ReferenceKind): value is EdgeKind {
-  switch (value) {
-    case 'contains':
-    case 'calls':
-    case 'imports':
-    case 'exports':
-    case 'extends':
-    case 'implements':
-    case 'references':
-    case 'type_of':
-    case 'returns':
-    case 'instantiates':
-    case 'overrides':
-    case 'decorates':
-    case 'event-handler':
-    case 'opens-form':
-    case 'opens-report':
-    case 'raises-event':
-    case 'subscribes-event':
-    case 'type-member':
-    case 'handles-error':
-      return true;
-    default:
-      return false;
-  }
+  // Derived from EDGE_KINDS (upstream's array + the appended VBA kinds), so a
+  // kind upstream adds — `navigates` in v1.6.5 — is never silently remapped
+  // to `references` by the VBA resolver path.
+  return EDGE_KIND_SET.has(value);
 }
+const EDGE_KIND_SET: ReadonlySet<string> = new Set<string>(EDGE_KINDS);
 
 /**
  * A reference that couldn't be resolved during extraction
@@ -490,12 +571,24 @@ export interface UnresolvedReference {
   candidates?: string[];
 
   /**
+  /** `unresolved_refs.id` when this ref was loaded from the database. Post-pass
+   * cleanup (delete-on-resolve / park-as-failed) targets exactly this row.
+   * Without it, cleanup falls back to deleting by (fromNodeId, referenceName,
+   * referenceKind) — which also removes SIBLING rows (same caller calling the
+   * same callee at other lines) that a later batch hasn't attempted yet, so
+   * their edges were silently never created when a batch boundary split the
+   * call sites (#1269).
+   */
+  rowId?: number;
+
+  /**
    * Optional metadata bag for language-/extractor-specific annotations on
    * unresolved references. Used by VBA to carry
    * `synthesizedBy: 'vba-form-binding'` on the form → sibling-`.cls`
    * reference so downstream resolvers can render the provenance inline.
    * Mirrors `Edge.metadata` and `Node.metadata` shapes
-   * (`Record<string, unknown>`).
+   * (`Record<string, unknown>`). Persisted in `unresolved_refs.metadata`
+   * (schema v18) and carried through the bulk store path.
    */
   metadata?: Record<string, unknown>;
 }
@@ -525,6 +618,17 @@ export interface Subgraph {
    * for graph traversals that don't run the search-ranking path.
    */
   confidence?: 'high' | 'low';
+
+  /** True when a traversal stopped at its node/edge safety budget. */
+  truncated?: boolean;
+}
+
+/** Safety budgets for impact traversal on high-fanout graphs. */
+export interface ImpactOptions {
+  /** Maximum nodes retained, including the focal node. Default: 10,000. */
+  maxNodes?: number;
+  /** Maximum edges retained. Default: 50,000. */
+  maxEdges?: number;
 }
 
 /**
@@ -710,6 +814,10 @@ export interface GraphStats {
   /** Database size in bytes */
   dbSizeBytes: number;
 
+  /** Size of the SQLite `-wal` sidecar in bytes (0 when absent). A WAL far
+   * larger than the DB at rest means killed sessions left it behind (#1431). */
+  walSizeBytes: number;
+
   /** Last update timestamp */
   lastUpdated: number;
 }
@@ -810,4 +918,13 @@ export interface FindRelevantContextOptions {
 
   /** Node types to include */
   nodeKinds?: NodeKind[];
+
+  /**
+   * Extra symbol names to merge in as exact-name search candidates, at a
+   * dampened score. Fed by the segment-vocabulary supplement (CodeGraph.
+   * findRelevantContext): word-level query terms can't reach camelCase names
+   * through FTS — `pinFeedIfNearBottom` is one FTS token — so names whose
+   * SEGMENTS the query's words name are seeded here instead.
+   */
+  seedNames?: string[];
 }

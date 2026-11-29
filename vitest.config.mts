@@ -1,41 +1,47 @@
+import { fileURLToPath } from 'node:url';
+import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig } from 'vitest/config';
+import { WASM_RUNTIME_FLAGS } from './src/extraction/wasm-runtime-flags';
 
+/**
+ * One process, two Vitest projects. The engine stays in Node; the UI package
+ * test alone gets Svelte compilation, jsdom and browser resolution conditions.
+ *
+ * Fork note: this is the only Vitest config. The fork's old sibling
+ * `vitest.config.ts` (30s timeout) is retired — its settings live here.
+ */
 export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
     include: ['__tests__/**/*.test.ts'],
     /**
-     * The integration suite starts many real Node/SQLite/indexing processes.
-     * On Windows, Vitest's default worker fan-out can exhaust V8 isolate memory
-     * and make a plain `npx vitest run` fail even when the individual tests are
-     * green. Keep local and CI runs deterministic by capping concurrent workers.
+     * Fork: the integration suite starts many real Node/SQLite/indexing
+     * processes. On Windows, Vitest's default worker fan-out can exhaust V8
+     * isolate memory and make a plain `vitest run` fail even when the
+     * individual tests are green. Keep local and CI runs deterministic by
+     * capping concurrent workers to one isolated fork. (Vitest 4 moved the
+     * old `poolOptions.forks` settings to top-level `isolate` / `execArgv`.)
      */
     maxWorkers: 1,
-    minWorkers: 1,
     pool: 'forks',
-    poolOptions: {
-      forks: {
-        execArgv: ['--liftoff-only', '--max-old-space-size=8192'],
-        isolate: true,
-      },
-    },
+    isolate: true,
+    // Suites that spawn the built CLI need a current dist/ (#1879), and the end
+    // of the run removes any home sandbox its own test file could not.
+    globalSetup: ['./__tests__/global-setup-dist.ts', './__tests__/global-setup-home-sandbox.ts'],
+    // A throwaway home dir (and git global config) per test file, so nothing
+    // the suite runs can write to the developer's real one (#2275).
+    setupFiles: ['./__tests__/setup-home-sandbox.ts'],
     /**
-     * Issue #53 follow-up: bump the repo-wide test timeout from vitest's
-     * default 5000ms to 30s. Several integration / e2e tests do real
-     * work that occasionally crosses 5s on the CI Windows runner under
-     * variable load (cold-start Node subprocesses + SQLite WAL
-     * checkpoint overhead + `node dist/bin/codegraph.js init`/`index`
-     * e2e). The earlier fix attempt (PR #70) added a sibling
-     * `vitest.config.ts` but vitest 3.x prefers the ESM `.mts` config
-     * when both are present, so the `.ts` was a silent no-op. This
-     * keeps the override on the actively-loaded `.mts` file.
-     *
-     * Per-test explicit timeouts (`it(name, fn, 15_000)`) STILL take
-     * precedence; this only lifts the default for tests that never set
-     * one. No assertion changes. No source-code changes.
+     * Since Vitest 3 a synchronous test or hook fails when it outlasts its
+     * timeout. Under Vitest 2 the timer could not fire until the body had
+     * returned, so a body blocked in `spawnSync` never timed out at all. Hundreds
+     * of tests here block on the built CLI, and on a loaded machine the 5 s and
+     * 10 s defaults would turn them into flakes. (The fork raised the default
+     * to 30s for the CI Windows runner too, issue #53.)
      */
     testTimeout: 30_000,
+    hookTimeout: 60_000,
     /**
      * Several MCP integration tests (mcp-daemon, mcp-initialize, mcp-ppid-watchdog,
      * mcp-roots) spawn `dist/bin/codegraph.js serve --mcp` with `process.execPath`
@@ -59,9 +65,69 @@ export default defineConfig({
        */
       CODEGRAPH_TELEMETRY: '0',
     },
+    /**
+     * The same V8 flags every real launch path passes (the bundled launcher,
+     * the CLI's self re-exec, refresh-launcher): keep tree-sitter grammar
+     * compilation on the Liftoff baseline tier. Without them a pool worker
+     * runs the grammars on the turboshaft optimizing tier, and once enough
+     * parses have warmed a grammar function up, its background tier-up job
+     * exhausts a compiler Zone and aborts the worker — `Fatal process out of
+     * memory: Zone`, surfaced by vitest only as "Worker exited unexpectedly"
+     * with the rest of the file's tests silently unrun (#1779, #1883; the
+     * product-side story is in wasm-runtime-flags.ts, #293/#298). V8 flags are
+     * process-global, so the parse worker threads a test spawns are covered
+     * too. Vitest 4 reads `test.execArgv`; the 2.x `poolOptions.forks.execArgv`
+     * is silently ignored here. The engine project inherits it via `extends`.
+     * Fork: `--max-old-space-size=8192` keeps the single Windows worker from
+     * running out of heap across the whole suite.
+     */
+    execArgv: [...WASM_RUNTIME_FLAGS, '--max-old-space-size=8192'],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'html'],
     },
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'engine',
+          include: ['__tests__/**/*.test.ts'],
+          // A lazy `require` of a `.ts` file can't run under vitest's module
+          // transform: see src/lazy-engine.ts.
+          alias: [
+            {
+              find: /^\.\/lazy-engine$/,
+              replacement: fileURLToPath(new URL('./__tests__/lazy-engine-eager.ts', import.meta.url)),
+            },
+            {
+              find: /^\.\/lazy-frameworks$/,
+              replacement: fileURLToPath(new URL('./__tests__/lazy-frameworks-eager.ts', import.meta.url)),
+            },
+          ],
+          exclude: ['**/node_modules/**', '**/dist/**', '__tests__/ui-package.test.ts'],
+        },
+      },
+      {
+        // Browser package resolution must not leak into the engine project:
+        // web-tree-sitter and other dual packages would resolve differently.
+        // And no `extends`: a project that extends takes the base's `include`
+        // too, so every engine suite would run a second time inside jsdom.
+        extends: false,
+        plugins: [svelte({ configFile: 'ui/svelte.config.js' })],
+        resolve: { conditions: ['browser'] },
+        test: {
+          name: 'ui',
+          globals: true,
+          include: ['__tests__/ui-package.test.ts'],
+          environment: 'jsdom',
+          server: {
+            deps: {
+              // @xyflow/svelte ships source .svelte files that Node cannot load.
+              inline: [/@xyflow\/svelte/],
+            },
+          },
+        },
+      },
+    ],
   },
 });

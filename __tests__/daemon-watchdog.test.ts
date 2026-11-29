@@ -12,6 +12,7 @@ import {
 } from '../src/mcp/daemon-registry';
 import { DaemonWatchdog } from '../src/mcp/daemon-watchdog';
 import { decodeLockInfo, getDaemonPidPath } from '../src/mcp/daemon-paths';
+import { CodeGraph } from '../src';
 
 /** A pid that's guaranteed dead: spawn a trivial process, let it exit, reap it. */
 async function deadPid(): Promise<number> {
@@ -29,12 +30,10 @@ function rec(root: string, pid: number, startedAt = Date.now()): DaemonRecord {
 function fakeProject(): string {
   // Make a fake .codegraph/ dir so
   // findNearestCodeGraphRoot() and getDaemonPidPath() both resolve correctly.
-  // isInitialized() requires BOTH the dir AND a codegraph.db file, so create
-  // an empty placeholder db so the project looks "initialized" to the daemon
-  // logic.
+  // isInitialized() requires a real index: since upstream #1895 an empty
+  // codegraph.db placeholder no longer counts, so build an (empty) one.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-watchdog-'));
-  fs.mkdirSync(path.join(root, '.codegraph'), { recursive: true });
-  fs.writeFileSync(path.join(root, '.codegraph', 'codegraph.db'), '');
+  CodeGraph.initSync(root).close();
   return root;
 }
 

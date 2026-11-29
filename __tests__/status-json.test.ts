@@ -14,6 +14,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { CodeGraph } from '../src';
 import { codeGraphDirName } from '../src/directory';
+import { EXTRACTION_VERSION as CURRENT_EXTRACTION_VERSION } from '../src/extraction/extraction-version';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 const PKG_VERSION = JSON.parse(
@@ -184,28 +185,29 @@ describe('reindexReasons in codegraph status --json (#189)', () => {
     expect(index.reindexReasons as unknown[]).toEqual([]);
   });
 
-  it('reports currentExtractionVersion=27, reindexRecommended=true, and reindexReasons=[extraction-version] for an index stamped with the previous extraction-version constant (26)', async () => {
+  it('reports currentExtractionVersion=EXTRACTION_VERSION, reindexRecommended=true, and reindexReasons=[extraction-version] for an index stamped with the previous extraction-version constant', async () => {
     fs.writeFileSync(path.join(tempDir, 'a.ts'), 'export const x = 1;\n');
     const cg = CodeGraph.initSync(tempDir);
     await cg.indexAll();
     cg.close();
 
-    // Simulate an index built by the previous engine (constant 26). The bumped
-    // binary (constant 27) must surface the mismatch as `extraction-version` in
+    // Simulate an index built by the previous engine (EXTRACTION_VERSION - 1).
+    // The current binary must surface the mismatch as `extraction-version` in
     // the reindexReasons array, alongside the boolean reindexRecommended=true.
+    const previous = CURRENT_EXTRACTION_VERSION - 1;
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { DatabaseSync } = require('node:sqlite');
     const db = new DatabaseSync(path.join(tempDir, codeGraphDirName(), 'codegraph.db'));
     db.prepare(
-      "INSERT INTO project_metadata (key, value, updated_at) VALUES ('indexed_with_extraction_version', '26', 0) " +
-        "ON CONFLICT(key) DO UPDATE SET value = '26'"
-    ).run();
+      "INSERT INTO project_metadata (key, value, updated_at) VALUES ('indexed_with_extraction_version', ?, 0) " +
+        'ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+    ).run(String(previous));
     db.close();
 
     const out = runStatusJson(tempDir);
     const index = out.index as Record<string, unknown>;
-    expect(index.currentExtractionVersion).toBe(27);
-    expect(index.builtWithExtractionVersion).toBe(26);
+    expect(index.currentExtractionVersion).toBe(CURRENT_EXTRACTION_VERSION);
+    expect(index.builtWithExtractionVersion).toBe(previous);
     expect(index.reindexRecommended).toBe(true);
     expect(Array.isArray(index.reindexReasons)).toBe(true);
     expect((index.reindexReasons as string[])).toContain('extraction-version');
@@ -251,6 +253,7 @@ describe('extraction-version bump smoke probe (#189)', () => {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { EXTRACTION_VERSION } = require('../dist/extraction/extraction-version');
     expect(stamped).toBe(EXTRACTION_VERSION);
-    expect(EXTRACTION_VERSION).toBe(27);
+    // The built binary carries the same constant as the source tree.
+    expect(EXTRACTION_VERSION).toBe(CURRENT_EXTRACTION_VERSION);
   });
 });

@@ -38,10 +38,12 @@ function defaultSpawnFn(
   args: string[],
   opts: { detached: boolean; env: NodeJS.ProcessEnv; windowsHide?: boolean; stdio?: 'ignore' | [ 'ignore', number, number ] }
 ): boolean {
+  // Always hidden: the respawned daemon is detached and has no console of its
+  // own, so a visible one would flash a window on Windows (#2312).
   const child = spawn(nodePath, args, {
     detached: opts.detached,
     stdio: opts.stdio,
-    windowsHide: opts.windowsHide,
+    windowsHide: true,
     env: opts.env,
   });
   child.unref();

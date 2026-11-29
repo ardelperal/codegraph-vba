@@ -4,11 +4,34 @@ All notable changes to CodeGraph are documented here. Each entry also ships as
 a [GitHub Release](https://github.com/ardelperal/codegraph-vba/releases) tagged
 `vX.Y.Z`, which is where most people will look.
 
+Each release opens with a short **Highlights** list — the handful of things most
+users will notice — followed by the full notes.
+
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Highlights
+
+- **Synced with upstream CodeGraph v1.6.5.** Everything upstream shipped from 1.5.0 to 1.6.5 is now in the fork, and your VBA / Access / Dysflow indexing works exactly as before. Upstream's own notes: [CodeGraph CHANGELOG](https://github.com/colbymchenry/codegraph/blob/v1.6.5/CHANGELOG.md).
+- **Faster indexing.** A native extraction kernel now ships inside every bundle and indexes the languages it covers; the rest, including VBA, keep the existing parser, and large files no longer stall indexing.
+- **More of your code in the graph.** Source files up to 4 MB are indexed, more routers and frameworks are read (Expo Router, Next.js, React Router, TanStack Router, Vue Router / Nuxt, SvelteKit, Elysia, CodeIgniter 3 and more), and calls, imports and types reach the code they mean in many more cases across languages.
+- **Better answers for your agent.** `codegraph_explore` says when each call in a flow happens, answers small questions with the definition and its uses, and `codegraph_callers` / `codegraph_callees` take an `offset` to page long lists.
+- **New commands.** `codegraph-vba cycles`, `codegraph-vba implementations`, `codegraph-vba unlock`, `codegraph-vba files --format package`, `codegraph-vba init --local-only`, and `codegraph-vba daemon stop --path <root>` to stop the background server of one project.
+- **More agents.** `codegraph-vba install` can also set up GitHub Copilot (VS Code, CLI, JetBrains), IBM Bob, Factory Droid, Windsurf, Qwen Code, DeepSeek Harness, Grok Build, Kimi Code, the Qoder CLI and Pi.
+- **A steadier background server.** A session no longer waits on a stuck server, checks that the server it connects to runs as you, and warns when files changed since the last index.
+- **Upgrading:** re-index your projects with `codegraph-vba index` after this release; many upstream fixes are written while indexing.
+
+### Fork notes
+
+- The fork keeps its identity: the `@aroman22/codegraph-vba` package, the `codegraph-vba` command, GitHub Releases from `ardelperal/codegraph-vba`, pnpm, and Node `>=22.5.0 <25.0.0`.
+- `codegraph-vba upgrade` still refreshes agent files only with `--refresh-agents`, and `install` still skips files that gentle-ai manages (#332).
+- npm publishing stays optional behind `NPM_TOKEN`; upstream's OIDC trusted publishing is not used.
+- OpenCode: the fork keeps the `mcp.codegraph` entry that gentle-ai recognises instead of upstream's OpenCode 2 `mcp.servers` layout.
+- The MCP server still introduces itself as `codegraph-vba` (now with the title "CodeGraph-VBA"), and `codegraph-vba status` still says "No source changes detected" / "Re-index recommended: <reasons>" (#193).
+- The browser viewer's `ui` workspace is installed by pnpm (`pnpm-workspace.yaml`); building now needs Node 22.12 or newer.
+- Upstream's CodeGraph Pro beta signup is turned off: `codegraph-vba install` and `codegraph-vba upgrade` never show the waitlist invitation and never send anything to getcodegraph.com.
 
 ## [3.0.0] - 2026-11-28
 

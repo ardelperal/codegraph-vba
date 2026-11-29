@@ -64,6 +64,28 @@ describe('codegraph node — argument handling (#1044)', () => {
     expect(stdout).toContain('export function util');
   });
 
+  // #1831: `codegraph node "src/util.ts:1-2"` — the way an agent pastes a file
+  // reference — answered `No indexed file matches`, worded identically to a
+  // genuine miss, for a file that IS indexed.
+  it('a path-like positional with a line suffix reads the file (#1831)', () => {
+    // Vacuity guard: the same path without the suffix does resolve.
+    const plain = runNode(tempDir, ['src/util.ts']);
+    expect(plain.code).toBe(0);
+    expect(plain.stdout).toContain('export function util');
+
+    for (const suffixed of ['src/util.ts:1', 'src/util.ts:1-1', 'src/util.ts#L1', 'src/util.ts#L1-L1']) {
+      const { stdout, code } = runNode(tempDir, [suffixed]);
+      expect(code).toBe(0);
+      expect(stdout).not.toMatch(/No indexed file matches/i);
+      expect(stdout).toContain('export function util');
+    }
+  });
+
+  it('a genuinely missing path still reports a miss, suffix or not (#1831)', () => {
+    const { stdout } = runNode(tempDir, ['src/nope.ts:1-2']);
+    expect(stdout).toMatch(/No indexed file matches/i);
+  });
+
   it('a bare symbol positional still routes to symbol mode', () => {
     const { stdout, code } = runNode(tempDir, ['util']);
     expect(code).toBe(0);
@@ -76,5 +98,44 @@ describe('codegraph node — argument handling (#1044)', () => {
     expect(code).not.toBe(0);
     expect(stderr).toMatch(/symbol name|file/i);
     expect(stderr).not.toMatch(/missing required argument/);
+  });
+});
+
+describe('codegraph node — symbol pinned to a file includes the body (#1284)', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-node-pin-'));
+    fs.mkdirSync(path.join(tempDir, 'a'));
+    fs.mkdirSync(path.join(tempDir, 'b'));
+    // Two same-named definitions, so `-f` is genuinely disambiguating.
+    fs.writeFileSync(
+      path.join(tempDir, 'a', 'state.ts'),
+      'export function setState(x: number): void {\n  console.log("A", x);\n}\n'
+    );
+    fs.writeFileSync(
+      path.join(tempDir, 'b', 'state.ts'),
+      'export function setState(y: string): void {\n  console.log("B", y);\n}\n'
+    );
+    const cg = CodeGraph.initSync(tempDir);
+    await cg.indexAll();
+    cg.close();
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('`node <symbol> -f <file>` prints the pinned definition WITH its source body', () => {
+    // The exact #1284 shape: `-f` narrowed the overload correctly but printed
+    // only Location + trail — no code fence — so the user had nothing to read.
+    const { stdout, code } = runNode(tempDir, ['setState', '-f', 'a/state.ts']);
+    expect(code).toBe(0);
+    expect(stdout).toContain('a/state.ts');
+    // The body is present (line-numbered fence), and it's the pinned overload.
+    expect(stdout).toMatch(/1\s+export function setState\(x: number\)/);
+    expect(stdout).toContain('console.log("A", x)');
+    // The other file's overload is not what was pinned.
+    expect(stdout).not.toContain('console.log("B", y)');
   });
 });

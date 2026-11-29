@@ -31,6 +31,7 @@
  * too.
  */
 import { spawnSync } from 'child_process';
+import { constants as osConstants } from 'os';
 
 /**
  * The V8 flag(s) that keep tree-sitter grammar compilation off the turboshaft
@@ -39,6 +40,37 @@ import { spawnSync } from 'child_process';
  * runtime, so a rename can't silently regress the fix).
  */
 export const WASM_RUNTIME_FLAGS: readonly string[] = ['--liftoff-only'];
+
+/**
+ * Node CLI options (not V8 flags) passed alongside the WASM flags on every
+ * launch path. `--disable-warning=ExperimentalWarning` mutes node:sqlite's
+ * "SQLite is an experimental feature" warning, which is emitted once per
+ * THREAD — the main process plus every parse worker — so during indexing it
+ * prints repeatedly, interleaved with the progress UI. Node options apply
+ * process-wide (workers inherit them), so the command line covers everything.
+ *
+ * `--max-semi-space-size=16` keeps V8's space for new objects at Node 22's size.
+ * Node 24 lets it grow to three times 64 MB in every thread, and allocating
+ * freely is enough to get there: a sync's peak memory was that space, not what
+ * it kept. Keeping it here costs no measurable CPU. It can only be set at
+ * start-up: a running thread's limit is fixed.
+ *
+ * Deliberately NOT part of the {@link processHasWasmRuntimeFlags} re-exec
+ * gate: a launcher passing only the WASM flags (an older installed bundle
+ * running a newer dist) must not trigger a whole re-exec over a cosmetic
+ * warning.
+ */
+export function nodeRuntimeFlagsFor(nodeVersion: string): readonly string[] {
+  // `--disable-warning` landed in Node 20.11 / 21.3; older nodes treat it as
+  // a fatal "bad option" at spawn. Those runtimes can't run codegraph anyway
+  // (node:sqlite needs >= 22.5), but let them reach our own version messaging
+  // instead of a cryptic spawn failure.
+  const [major = 0, minor = 0] = nodeVersion.split('.').map(Number);
+  const supported = major > 21 || (major === 21 && minor >= 3) || (major === 20 && minor >= 11);
+  return supported ? ['--disable-warning=ExperimentalWarning', '--max-semi-space-size=16'] : [];
+}
+
+export const NODE_RUNTIME_FLAGS: readonly string[] = nodeRuntimeFlagsFor(process.versions.node);
 
 /**
  * Env var set on the relaunched child so a detection slip can never cause an
@@ -76,8 +108,10 @@ export function buildRelaunchArgv(
   scriptArgs: readonly string[],
   execArgv: readonly string[] = process.execArgv
 ): string[] {
-  const preserved = execArgv.filter((arg) => !WASM_RUNTIME_FLAGS.includes(arg));
-  return [...WASM_RUNTIME_FLAGS, ...preserved, scriptPath, ...scriptArgs];
+  const preserved = execArgv.filter(
+    (arg) => !WASM_RUNTIME_FLAGS.includes(arg) && !NODE_RUNTIME_FLAGS.includes(arg)
+  );
+  return [...NODE_RUNTIME_FLAGS, ...WASM_RUNTIME_FLAGS, ...preserved, scriptPath, ...scriptArgs];
 }
 
 /**
@@ -106,5 +140,30 @@ export function relaunchWithWasmRuntimeFlagsIfNeeded(scriptPath: string): void {
     // this process. Degraded (may OOM on huge repos) but not broken.
     return;
   }
-  process.exit(result.status ?? (result.signal ? 1 : 0));
+  if (result.signal) {
+    // The relaunched process was killed by a signal, most often the kernel's
+    // out-of-memory killer. Say so and exit as a shell would, so a script or
+    // CI can tell a kill from a failure; a bare exit 1 said neither (#3277).
+    process.stderr.write(signalKillMessage(result.signal) + '\n');
+    process.exit(signalExitCode(result.signal));
+  }
+  process.exit(result.status ?? 0);
+}
+
+/**
+ * The exit code a shell gives a process a signal killed: 128 plus the signal's
+ * number (137 for SIGKILL, 143 for SIGTERM), or 1 for a signal this platform
+ * doesn't number. The npm shim (scripts/npm-shim.js) does the same for the
+ * bundled runtime it starts.
+ */
+export function signalExitCode(signal: string): number {
+  const number = (osConstants.signals as Record<string, number | undefined>)[signal];
+  return typeof number === 'number' ? 128 + number : 1;
+}
+
+/** What `codegraph` prints when the process it started was killed by `signal`. */
+export function signalKillMessage(signal: string): string {
+  return signal === 'SIGKILL'
+    ? 'codegraph: the process was killed by SIGKILL; the system may have run out of memory.'
+    : `codegraph: the process was stopped by ${signal}.`;
 }

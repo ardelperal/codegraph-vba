@@ -20,16 +20,19 @@ const parsePools = vi.hoisted(() => [] as Array<{
   destroy: ReturnType<typeof vi.fn>;
 }>);
 
-vi.mock('../src/extraction/parse-pool', () => ({
+vi.mock('../src/extraction/parse-pool', async (importOriginal) => ({
+  // Keep the module's pure helpers (parseWindowSize, …); replace the pool only.
+  ...(await importOriginal<typeof import('../src/extraction/parse-pool')>()),
   resolveParsePoolSize: () => 1,
   resolveParseTimeoutMs: () => 30_000,
   ParseWorkerPool: class {
     readonly size = 1;
     readonly destroy = vi.fn();
     async requestParse() {
-      return { nodes: [], edges: [], errors: [{ message: 'fixture warning', severity: 'warning' }] };
+      return { nodes: [], edges: [], unresolvedReferences: [], errors: [{ message: 'fixture warning', severity: 'warning' }] };
     }
     recycleAll() {}
+    prewarm() {}
     constructor() { parsePools.push(this); }
   },
 }));
@@ -197,11 +200,25 @@ describe.skipIf(process.platform === 'win32')('index/init orphan supervision (#9
  * file while replacing only the worker boundary.
  */
 describe('index parse-pool cleanup (#241)', () => {
-  afterEach(() => { parsePools.length = 0; });
+  const cleanups: Array<() => void> = [];
+  afterEach(() => {
+    parsePools.length = 0;
+    while (cleanups.length > 0) cleanups.pop()!();
+  });
 
   async function createOrchestrator() {
     const { ExtractionOrchestrator } = await import('../src/extraction');
-    return new ExtractionOrchestrator(process.cwd(), {} as never);
+    const { DatabaseConnection } = await import('../src/db');
+    const { QueryBuilder } = await import('../src/db/queries');
+    // A real, empty database: upstream's indexAll reads file rows (#1541
+    // zero-node heal, change checks), so a stub object no longer suffices.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-pool-cleanup-'));
+    const conn = DatabaseConnection.initialize(path.join(dir, 'codegraph.db'));
+    cleanups.push(() => {
+      conn.close();
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    });
+    return new ExtractionOrchestrator(process.cwd(), new QueryBuilder(conn.getDb()));
   }
 
   it('destroys the parse pool exactly once after a successful index', async () => {

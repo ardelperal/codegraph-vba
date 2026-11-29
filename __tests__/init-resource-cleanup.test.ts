@@ -30,6 +30,16 @@ vi.mock('commander', () => {
       if (!cli.initAction) throw new Error('init action was not registered');
       cli.actionPromise = cli.initAction('C:/safe-project', {});
     }
+
+    // Any other builder method the CLI chains (`alias`, `argument`,
+    // `addHelpText`, … — upstream adds more over time) is a no-op returning
+    // the command, like the real builder.
+    constructor() {
+      return new Proxy(this, {
+        get: (target, prop, receiver) =>
+          prop in target ? Reflect.get(target, prop, receiver) : () => receiver,
+      });
+    }
   }
   return { Command: FakeCommand };
 });
@@ -41,6 +51,9 @@ vi.mock('../src/bin/command-supervision', () => ({ installCommandSupervision: ()
 vi.mock('../src/directory', () => ({
   getCodeGraphDir: (root: string) => `${root}/.codegraph`,
   isInitialized: () => false,
+  // Upstream's init also refuses a foreign / schemaless codegraph.db first.
+  hasForeignDbFile: () => false,
+  hasSchemalessDb: () => false,
   unsafeIndexRootReason: () => null,
   findNearestCodeGraphRoot: () => null,
   planFrontload: vi.fn(),
@@ -84,7 +97,9 @@ async function runInit(): Promise<void> {
   process.env.CODEGRAPH_WASM_RELAUNCHED = '1';
   const log = { error: vi.fn(), info: vi.fn(), warn: vi.fn(), success: vi.fn() };
   const clack = { intro: vi.fn(), outro: vi.fn(), log, note: vi.fn(), confirm: vi.fn(), isCancel: () => false };
-  vi.stubGlobal('Function', vi.fn(() => async () => clack));
+  // `new Function(...)` in the CLI: Vitest 4 only constructs a mock whose
+  // implementation is a `function`, not an arrow.
+  vi.stubGlobal('Function', vi.fn(function () { return async () => clack; }));
   await import('../src/bin/codegraph');
   await cli.actionPromise;
 }

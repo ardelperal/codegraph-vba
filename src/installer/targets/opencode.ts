@@ -29,6 +29,13 @@
  * (not `mcpServers`), takes `command` as a string array combining
  * binary + args, and includes an explicit `enabled` flag.
  *
+ * Fork note (v1.6.5 sync): upstream CodeGraph moved to OpenCode 2's native
+ * `mcp.servers.codegraph` (`disabled: false`, `codemode: false`, #1698) and
+ * migrates `mcp.codegraph` away. This fork deliberately keeps the v1
+ * `mcp.codegraph` entry: gentle-ai's OpenCode reconciliation only accepts
+ * `mcp.codegraph` in exactly this shape (issue #328). Uninstall also sweeps
+ * a stray `mcp.servers.codegraph` left by an upstream install.
+ *
  * Reads + writes go through `jsonc-parser` so any `//` and `/* *\/`
  * comments the user has added to their `.jsonc` survive idempotent
  * re-runs.
@@ -54,6 +61,7 @@ import {
 import {
   CODEGRAPH_SECTION_END,
   CODEGRAPH_SECTION_START,
+  OPENCODE_INSTRUCTIONS_BLOCK,
 } from '../instructions-template';
 
 function globalConfigDir(): string {
@@ -160,8 +168,10 @@ class OpencodeTarget implements AgentTarget {
 
     // AGENTS.md gets the short marker-fenced CodeGraph block (#704):
     // subagents and non-MCP harnesses read AGENTS.md but never the MCP
-    // initialize instructions. Upsert self-heals a stale pre-#529 block.
-    files.push(upsertInstructionsEntry(instructionsPath(loc)));
+    // initialize instructions. Upsert self-heals a stale pre-#529 block, and
+    // the plain block an earlier install wrote. OpenCode's block names the
+    // tool as OpenCode lists it, `codegraph_codegraph_explore` (#1267).
+    files.push(upsertInstructionsEntry(instructionsPath(loc), OPENCODE_INSTRUCTIONS_BLOCK));
 
     // Self-heal a pre-#535 install that wrote to %APPDATA%/opencode —
     // opencode never reads it, so anything of ours there is stale.
@@ -245,8 +255,9 @@ function writeMcpEntry(loc: Location): WriteResult['files'][number] {
 /**
  * Surgically drop our MCP entry from one config file, sweeping BOTH the
  * canonical key (`codegraph`) AND the legacy key (`codegraph-vba`) that
- * earlier fork releases wrote. Leaves sibling servers,
- * comments, and formatting untouched; drops an emptied `mcp` wrapper too.
+ * earlier fork releases wrote, plus an upstream OpenCode 2
+ * `mcp.servers.codegraph`. Leaves sibling servers, comments, and formatting
+ * untouched; drops emptied `mcp.servers` / `mcp` wrappers too.
  * Shared by uninstall and the legacy-%APPDATA% sweep.
  */
 function removeMcpEntryAt(file: string): WriteResult['files'][number] {
@@ -259,6 +270,16 @@ function removeMcpEntryAt(file: string): WriteResult['files'][number] {
   if (!mcp || typeof mcp !== 'object') return { path: file, action: 'not-found' };
 
   let updated = text;
+  if (mcp.servers && typeof mcp.servers === 'object' && mcp.servers.codegraph) {
+    const edits = modify(updated, ['mcp', 'servers', 'codegraph'], undefined, { formattingOptions: FORMATTING });
+    updated = applyEdits(updated, edits);
+    // If `mcp.servers` is now an empty object, drop that wrapper.
+    const mid = parseConfig(updated);
+    if (mid.mcp?.servers && typeof mid.mcp.servers === 'object' &&
+        Object.keys(mid.mcp.servers).length === 0) {
+      updated = applyEdits(updated, modify(updated, ['mcp', 'servers'], undefined, { formattingOptions: FORMATTING }));
+    }
+  }
   for (const key of ['codegraph', LEGACY_MCP_KEY]) {
     if (mcp[key]) {
       const edits = modify(updated, ['mcp', key], undefined, { formattingOptions: FORMATTING });
@@ -266,7 +287,7 @@ function removeMcpEntryAt(file: string): WriteResult['files'][number] {
     }
   }
 
-  // If nothing was actually removed (both keys were absent), bail.
+  // If nothing was actually removed (no key was present), bail.
   if (updated === text) return { path: file, action: 'not-found' };
 
   // If `mcp` is now an empty object, drop the wrapper too.

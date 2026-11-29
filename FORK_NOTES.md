@@ -23,11 +23,11 @@ Las pruebas del [extractor UI](__tests__/extraction-vba-form.test.ts) y del [eje
 
 `origin` corresponde a `ardelperal/codegraph-vba`; `upstream`, a `colbymchenry/codegraph`.
 
-La base integrada es upstream `v1.4.1`, no upstream `v1.6.0`. Las dos líneas de versión son independientes; la planificación de un merge no equivale a código integrado.
+La base integrada es upstream `v1.6.5` (merge `c876ec82`, issue #331); la anterior era `v1.4.1`. Las dos líneas de versión son independientes: el fork `3.1.0` integra upstream `v1.6.5`.
 
 Una sincronización debe identificar el tag y commit upstream objetivo, medir la divergencia y preservar la identidad y las pruebas VBA/Access del fork.
 
-- [ ] TODO (sincronización v1.6.5, issue #331): la rama `sync/upstream-v1.6.5` contiene el merge de upstream `v1.6.5` (`aedff9ab`) sin verificar. Actualizar la base integrada solo después de confirmar la ascendencia en Git y los guardas en Node 22 (pnpm, suite completa, suite VBA).
+- [x] Sincronización v1.6.5 (issue #331): ascendencia confirmada (`git merge-base --is-ancestor v1.6.5`), 60 conflictos clasificados, paridad VBA verificada en un corpus Access de 163 ficheros (solo desaparecen 2 aristas JSX falsas) y migraciones del fork renumeradas a 17/18 con reconciliación de bases de datos existentes. La vigilancia semanal de releases upstream abre una issue por cada versión nueva.
 
 ## Comprobación antes de actualizar estas notas
 

@@ -73,6 +73,22 @@ it.runIf(expectKernel)('kernel binary must exist when CODEGRAPH_KERNEL_EXPECT=1'
   expect(kernelBuilt, `expected kernel at ${KERNEL_PATH} — run scripts/build-kernel.sh`).toBe(true);
 });
 
+describe('kernel kind tables (source, no binary needed)', () => {
+  it('the Rust kernel kind tables are a prefix of the TS tables (fork VBA kinds appended)', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'codegraph-kernel', 'src', 'buffers.rs'), 'utf8');
+    const grab = (name: string): string[] => {
+      const i = src.indexOf(`pub const ${name}`);
+      expect(i, `${name} in buffers.rs`).toBeGreaterThanOrEqual(0);
+      return [...src.slice(i, src.indexOf('];', i)).matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
+    };
+    const rustNodes = grab('NODE_KINDS');
+    const rustEdges = grab('EDGE_KINDS');
+    expect(rustNodes.length).toBeGreaterThan(0);
+    expect(NODE_KINDS.slice(0, rustNodes.length)).toEqual(rustNodes);
+    expect(EDGE_KINDS.slice(0, rustEdges.length)).toEqual(rustEdges);
+  });
+});
+
 describe.skipIf(!kernelBuilt)('kernel scaffold', () => {
   it('loads and its kind tables are a prefix of src/types.ts', () => {
     const kernel = getKernel();

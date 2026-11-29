@@ -32,7 +32,7 @@ function shell(script: string, args: string[] = [], extraEnv: NodeJS.ProcessEnv 
 function stage(osfam = windows ? 'win32' : process.platform) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph bundle space '));
   roots.push(root);
-  const bundle = path.join(root, `codegraph-${osfam}-x64`);
+  const bundle = path.join(root, `codegraph-vba-${osfam}-x64`);
   fs.mkdirSync(path.join(bundle, 'bin'), { recursive: true });
   fs.mkdirSync(path.join(bundle, 'lib/dist/bin'), { recursive: true });
   const convert = windows ? '$(cygpath -u "$1")' : '$1';
@@ -134,14 +134,14 @@ describe('bundled launchers (#1278)', () => {
   it.runIf(!windows).each(['x64', 'arm64'])('ships both launchers in the Windows %s archive', (arch) => {
     const { root, bundle } = stage('win32');
     const target = `win32-${arch}`;
-    if (arch !== 'x64') fs.renameSync(bundle, path.join(root, `codegraph-${target}`));
+    if (arch !== 'x64') fs.renameSync(bundle, path.join(root, `codegraph-vba-${target}`));
     const result = shell(`set -eu\nWORK="$1"\nOUT="$1/release"\nOSFAM=win32\nTARGET="$2"\n${archiveRecipe}`, [root, target]);
     expect(result.status, result.stderr).toBe(0);
-    const list = spawnSync('unzip', ['-Z1', path.join(root, 'release', `codegraph-${target}.zip`)], { encoding: 'utf8' });
+    const list = spawnSync('unzip', ['-Z1', path.join(root, 'release', `codegraph-vba-${target}.zip`)], { encoding: 'utf8' });
     expect(list.status, list.stderr).toBe(0);
     const entries = list.stdout.split('\n');
-    for (const file of ['bin/codegraph', 'bin/codegraph.cmd', 'node.exe']) {
-      expect(entries).toContain(`codegraph-${target}/${file}`);
+    for (const file of ['bin/codegraph', 'bin/codegraph.cmd', 'bin/codegraph-vba', 'bin/codegraph-vba.cmd', 'node.exe']) {
+      expect(entries).toContain(`codegraph-vba-${target}/${file}`);
     }
   });
 });

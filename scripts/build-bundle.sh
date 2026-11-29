@@ -111,7 +111,13 @@ echo "[bundle] installing production dependencies"
 # dir but leaves @clack/core buried in `.pnpm/`, so `init` dies with
 # `Cannot find package '@clack/core'`. A hoisted tree has zero symlinks and
 # survives archiving on every platform. See issue #28.
-( cd "$STAGE/lib" && pnpm install --prod --ignore-scripts --frozen-lockfile --config.node-linker=hoisted >/dev/null 2>&1 )
+#
+# `--config.prefer-symlinked-executables=false`: with the hoisted linker on
+# POSIX, pnpm defaults to symlinking package bins into node_modules/.bin. Since
+# the v1.6.5 sync the install carries the `ui` workspace's deps, and acorn
+# (under svelte) has a bin, so .bin/acorn became the tree's one symlink. Shell
+# shims keep the tree symlink-free; Windows always uses shims.
+( cd "$STAGE/lib" && pnpm install --prod --ignore-scripts --frozen-lockfile --config.node-linker=hoisted --config.prefer-symlinked-executables=false >/dev/null 2>&1 )
 rm -f "$STAGE/lib/package-lock.json" "$STAGE/lib/pnpm-lock.yaml"
 
 # 3b. Native extraction kernel (optional). Included when a prebuilt .node for

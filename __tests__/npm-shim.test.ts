@@ -104,14 +104,14 @@ describe('npm-shim windowsHide (#1092)', () => {
 describe('npm-shim exit status (#3277)', () => {
   function runStubbedShim(result: { status: number | null; signal: string | null }) {
     const pkg = makePkg();
-    const platformPkg = path.join(pkg, 'node_modules', '@colbymchenry', `codegraph-${target}`);
+    const platformPkg = path.join(pkg, 'node_modules', '@aroman22', `codegraph-vba-${target}`);
     // Both layouts the shim resolves: Windows' node.exe + entry, and POSIX's launcher.
     for (const file of ['node.exe', path.join('lib', 'dist', 'bin', 'codegraph.js'), path.join('bin', 'codegraph')]) {
       fs.mkdirSync(path.dirname(path.join(platformPkg, file)), { recursive: true });
       fs.writeFileSync(path.join(platformPkg, file), '');
     }
     fs.writeFileSync(path.join(platformPkg, 'package.json'),
-      JSON.stringify({ name: `@colbymchenry/codegraph-${target}`, version: '9.9.9-test' }) + '\n');
+      JSON.stringify({ name: `@aroman22/codegraph-vba-${target}`, version: '9.9.9-test' }) + '\n');
     const stub = path.join(pkg, 'stub-spawn.cjs');
     fs.writeFileSync(stub, [
       "const cp = require('child_process');",
@@ -260,13 +260,13 @@ describe.skipIf(isWindows)('npm-shim launcher', () => {
     ['TERM', 143, 'codegraph: the process was stopped by SIGTERM.'],
   ])('reports a bundle killed by SIG%s and exits %i (#3277)', async (signal, code, message) => {
     const pkg = makePkg();
-    const platformPkg = path.join(pkg, 'node_modules', '@colbymchenry', `codegraph-${target}`);
+    const platformPkg = path.join(pkg, 'node_modules', '@aroman22', `codegraph-vba-${target}`);
     const binDir = path.join(platformPkg, 'bin');
     fs.mkdirSync(binDir, { recursive: true });
     fs.writeFileSync(path.join(binDir, 'codegraph'), `#!/bin/sh\nkill -${signal} $$\n`);
     fs.chmodSync(path.join(binDir, 'codegraph'), 0o755);
     fs.writeFileSync(path.join(platformPkg, 'package.json'),
-      JSON.stringify({ name: `@colbymchenry/codegraph-${target}`, version: '9.9.9-test' }) + '\n');
+      JSON.stringify({ name: `@aroman22/codegraph-vba-${target}`, version: '9.9.9-test' }) + '\n');
     const r = await runShim(pkg, ['index'], { CODEGRAPH_INSTALL_DIR: mkTmp('cache') });
 
     expect(r.status).toBe(code);
@@ -275,13 +275,13 @@ describe.skipIf(isWindows)('npm-shim launcher', () => {
 
   it('passes a bundle\'s own exit code through unchanged (#3277)', async () => {
     const pkg = makePkg();
-    const platformPkg = path.join(pkg, 'node_modules', '@colbymchenry', `codegraph-${target}`);
+    const platformPkg = path.join(pkg, 'node_modules', '@aroman22', `codegraph-vba-${target}`);
     const binDir = path.join(platformPkg, 'bin');
     fs.mkdirSync(binDir, { recursive: true });
     fs.writeFileSync(path.join(binDir, 'codegraph'), '#!/bin/sh\nexit 3\n');
     fs.chmodSync(path.join(binDir, 'codegraph'), 0o755);
     fs.writeFileSync(path.join(platformPkg, 'package.json'),
-      JSON.stringify({ name: `@colbymchenry/codegraph-${target}`, version: '9.9.9-test' }) + '\n');
+      JSON.stringify({ name: `@aroman22/codegraph-vba-${target}`, version: '9.9.9-test' }) + '\n');
     const r = await runShim(pkg, [], { CODEGRAPH_INSTALL_DIR: mkTmp('cache') });
 
     expect(r.status).toBe(3);

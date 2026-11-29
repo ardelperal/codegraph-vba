@@ -34,6 +34,7 @@ The three tables below are the contract surface for external SQL consumers (see 
 
 | Name | Unique | Origin | Partial |
 |---|---|---|---|
+| `idx_edges_synthesis_site` | no | c | yes |
 | `idx_edges_provenance` | no | c | no |
 | `idx_edges_identity` | yes | c | no |
 | `idx_edges_target_kind` | no | c | no |
@@ -105,6 +106,10 @@ The three tables below are the contract surface for external SQL consumers (see 
 
 | Name | Unique | Origin | Partial |
 |---|---|---|---|
+| `idx_unresolved_failed_module_member` | no | c | yes |
+| `idx_unresolved_failed_module_name` | no | c | yes |
+| `idx_unresolved_failed_import_name` | no | c | yes |
+| `idx_unresolved_failed_import_tail` | no | c | yes |
 | `idx_unresolved_failed_tail` | no | c | yes |
 | `idx_unresolved_status` | no | c | no |
 | `idx_unresolved_from_name` | no | c | no |
@@ -173,14 +178,30 @@ Internal bookkeeping for the indexer — versions, project metadata, the prompt-
 | `indexed_at` | INTEGER NOT NULL | implementation detail |
 | `node_count` | INTEGER NULL DEFAULT "0" | implementation detail |
 | `errors` | TEXT NULL | implementation detail |
+| `generated` | INTEGER NOT NULL DEFAULT "0" | implementation detail |
 
 ### Indexes
 
 | Name | Unique | Origin | Partial |
 |---|---|---|---|
+| `idx_files_generated` | no | c | yes |
 | `idx_files_modified_at` | no | c | no |
 | `idx_files_language` | no | c | no |
 | `sqlite_autoindex_files_1` | yes | pk | no |
+
+## synthesis_inputs
+
+**Stability: implementation detail.** Internal to the indexer; may change between minor releases without notice.
+
+| Column | Type | Stability |
+|---|---|---|
+| `file_path` | TEXT NULL PRIMARY KEY (part 1) | implementation detail |
+
+### Indexes
+
+| Name | Unique | Origin | Partial |
+|---|---|---|---|
+| `sqlite_autoindex_synthesis_inputs_1` | yes | pk | no |
 
 ## nodes_fts
 

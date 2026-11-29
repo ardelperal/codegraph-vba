@@ -27,6 +27,8 @@ La base integrada es upstream `v1.4.1`, no upstream `v1.6.0`. Las dos líneas de
 
 Una sincronización debe identificar el tag y commit upstream objetivo, medir la divergencia y preservar la identidad y las pruebas VBA/Access del fork.
 
+- [ ] TODO (sincronización v1.6.5, issue #331): la rama `sync/upstream-v1.6.5` contiene el merge de upstream `v1.6.5` (`aedff9ab`) sin verificar. Actualizar la base integrada solo después de confirmar la ascendencia en Git y los guardas en Node 22 (pnpm, suite completa, suite VBA).
+
 ## Comprobación antes de actualizar estas notas
 
 - [ ] Verificar versión y ascendencia en Git antes de afirmar que upstream está integrado.

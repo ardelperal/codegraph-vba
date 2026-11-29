@@ -21,4 +21,11 @@
  * turns the re-index hint into noise — keep it honest (see CLAUDE.md, "Honesty
  * in the product is load-bearing").
  */
-export const EXTRACTION_VERSION = 27;
+//
+// VBA FORK POLICY (upstream sync v1.6.5): the fork and upstream each bumped
+// this counter independently (fork 27, upstream 29 at v1.6.5). There is ONE
+// counter, and on every upstream sync it becomes max(fork, upstream) + 1, so
+// it stays monotonic for BOTH lineages and every existing index — built by
+// the fork or by upstream — is flagged for re-index exactly once. Between
+// syncs, fork-only extraction changes bump it by +1 as usual.
+export const EXTRACTION_VERSION = 30;

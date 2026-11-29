@@ -5,11 +5,12 @@
  */
 
 import { SqliteDatabase } from './sqlite-adapter';
+import { referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './reference-tail';
 
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 10;
+export const CURRENT_SCHEMA_VERSION = 18;
 
 /**
  * Migration definition
@@ -108,8 +109,9 @@ const migrations: Migration[] = [
       // DDL only — instant on any size database (the row-churn hazards of #1067
       // don't apply). The table starts EMPTY on migrated databases; `sync`
       // detects that over a populated graph and backfills batched+yielding
-      // (CodeGraph.rebuildNameSegmentVocab), and any full index rebuilds it
-      // from scratch. Keep the definition in lockstep with schema.sql.
+      // (CodeGraph.rebuildNameSegmentVocab), and a full index into a fresh
+      // database fills it from scratch. Keep the definition in lockstep with
+      // schema.sql.
       db.exec(`
         CREATE TABLE IF NOT EXISTS name_segment_vocab (
           segment TEXT NOT NULL,
@@ -153,33 +155,233 @@ const migrations: Migration[] = [
   {
     version: 9,
     description:
+      'Add files.generated — index-time content-header generated-file detection for ranking (#1500)',
+    up: (db) => {
+      // DDL only — instant on any size database, and NO backfill: the flag is
+      // derived from file CONTENT, which this migration has no access to (the
+      // files table stores a hash, not the bytes). Migrated rows therefore stay
+      // 0 until the next full index re-extracts them, and every reader unions
+      // the flag with the path-only check, so an un-backfilled database keeps
+      // exactly the pre-#1500 behavior instead of regressing. `sync` heals it
+      // file-by-file as files change. This is why the CHANGELOG entry says a
+      // re-index is required to pick up the new detection.
+      //
+      // ALTER TABLE has no IF NOT EXISTS, so guard for idempotency — a database
+      // created from current schema.sql already has the column (matters when
+      // migrations are re-run from an older recorded version, as the v6
+      // regression test does). Keep in lockstep with schema.sql.
+      const cols = db.prepare('PRAGMA table_info(files)').all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === 'generated')) {
+        db.exec('ALTER TABLE files ADD COLUMN generated INTEGER NOT NULL DEFAULT 0');
+      }
+      db.exec(
+        'CREATE INDEX IF NOT EXISTS idx_files_generated ON files(path) WHERE generated = 1'
+      );
+    },
+  },
+  {
+    version: 10,
+    description: 'Track synthesis inputs and stabilize synthesis traversal for incremental refresh (#1988)',
+    up: (db) => {
+      db.exec(`
+        DROP INDEX IF EXISTS idx_nodes_kind;
+        CREATE INDEX idx_nodes_kind ON nodes(kind, file_path, start_line, id);
+        CREATE TABLE IF NOT EXISTS synthesis_inputs (
+          file_path TEXT PRIMARY KEY REFERENCES files(path) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_edges_synthesis_site ON edges(CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.registeredAt') END)
+          WHERE CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.synthesizedBy') END IS NOT NULL;
+        UPDATE edges SET metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.synthesizedBy', 'go-method-contains')
+          WHERE kind = 'contains' AND provenance IS NULL AND EXISTS (
+            SELECT 1 FROM nodes s JOIN nodes t ON t.id = edges.target
+            WHERE s.id = edges.source AND s.language = 'go' AND t.language = 'go'
+              AND s.kind IN ('struct', 'class', 'interface', 'enum', 'type_alias') AND t.kind = 'method'
+              AND s.file_path != t.file_path
+          );
+        INSERT OR REPLACE INTO project_metadata(key, value, updated_at)
+          VALUES ('synthesis_pending', '1', 0);
+      `);
+    },
+  },
+  {
+    version: 11,
+    description: 'Guard synthesis metadata lookups against malformed JSON',
+    up: (db) => {
+      // Existing v10 indexes keep their old expression under IF NOT EXISTS.
+      // Rebuild transactionally; the guarded v10 definition also lets older
+      // databases containing malformed metadata reach this migration safely.
+      db.exec(`
+        DROP INDEX IF EXISTS idx_edges_synthesis_site;
+        CREATE INDEX idx_edges_synthesis_site
+          ON edges(CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.registeredAt') END)
+          WHERE CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.synthesizedBy') END IS NOT NULL;
+      `);
+    },
+  },
+  {
+    version: 12,
+    description: 'Retry a failed import when sync adds the file it names: path tails and failed-import indexes',
+    up: (db) => {
+      // Partial over failed imports, so both stay small. Keep the definitions
+      // in lockstep with schema.sql.
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_unresolved_failed_import_tail ON unresolved_refs(reference_kind, name_tail) WHERE status = 'failed' AND reference_kind = 'imports';
+        CREATE INDEX IF NOT EXISTS idx_unresolved_failed_import_name ON unresolved_refs(reference_kind, reference_name) WHERE status = 'failed' AND reference_kind = 'imports';
+      `);
+      // A path import parked before this version carries its dotted tail —
+      // the extension or a path fragment — which no file's keys match.
+      // Rewrite it to the path tail a failed import is parked under now.
+      // Idempotent: a rewritten tail rewrites to itself.
+      const update = db.prepare('UPDATE unresolved_refs SET name_tail = ? WHERE id = ?');
+      const rows = db
+        .prepare("SELECT id, reference_name FROM unresolved_refs WHERE status = 'failed' AND reference_kind = 'imports' AND reference_name LIKE '%/%'")
+        .all() as Array<{ id: number; reference_name: string }>;
+      for (const row of rows) update.run(referenceNameTail(row.reference_name, 'imports'), row.id);
+    },
+  },
+  {
+    version: 13,
+    description: 'Retry a failed path reference when sync adds the file it names: file-name tails',
+    up: (db) => {
+      // A path reference parked before this version — a Liquid
+      // `snippets/price.liquid` — carries its extension as its tail, which no
+      // node is named. Rewrite it to the file name a failed path reference is
+      // parked under now. Idempotent: a rewritten tail rewrites to itself.
+      const update = db.prepare('UPDATE unresolved_refs SET name_tail = ? WHERE id = ?');
+      const rows = db
+        .prepare("SELECT id, reference_name, name_tail FROM unresolved_refs WHERE status = 'failed' AND reference_kind = 'references' AND reference_name LIKE '%/%.%'")
+        .all() as Array<{ id: number; reference_name: string; name_tail: string }>;
+      for (const row of rows) {
+        const tail = referenceNameTail(row.reference_name, 'references');
+        if (tail !== row.name_tail) update.run(tail, row.id);
+      }
+    },
+  },
+  {
+    version: 14,
+    description: 'Retry a failed route module reference when sync adds or changes its file: module tails',
+    up: (db) => {
+      // A route's reference to the module it lazily loads, parked before this
+      // version — React Router's `lazy-import:./pages/Team`, Vue Router's and
+      // Angular's `import:./home/home.component#HomeComponent`, each also
+      // behind `layout:` — carries a fragment of its path as its tail
+      // ('/pages/Team', 'component#HomeComponent'), which no file's keys
+      // match. Rewrite it to the module tail it is parked under now.
+      // Idempotent: a rewritten tail rewrites to itself.
+      //
+      // Each prefix is a range of idx_unresolved_name. The `+` keeps the
+      // planner off idx_unresolved_status, which it otherwise picks although
+      // 'failed' is nearly every row: on vscode's index that read 830K rows,
+      // about a second, to select none.
+      const update = db.prepare('UPDATE unresolved_refs SET name_tail = ? WHERE id = ?');
+      const rows = db
+        .prepare(`SELECT id, reference_name, reference_kind, name_tail FROM unresolved_refs
+          WHERE (reference_name GLOB 'lazy-import:*' OR reference_name GLOB 'import:*' OR reference_name GLOB 'layout:*')
+            AND +status = 'failed' AND +reference_kind IN ('references', 'calls')`)
+        .all() as Array<{ id: number; reference_name: string; reference_kind: string; name_tail: string }>;
+      for (const row of rows) {
+        const tail = referenceNameTail(row.reference_name, row.reference_kind);
+        if (tail !== row.name_tail) update.run(tail, row.id);
+      }
+    },
+  },
+  {
+    version: 15,
+    description: 'Retry a failed reference through an import binding by its whole name: module-tail name index',
+    up: (db) => {
+      // A failed reference through an import binding the module declares
+      // under another name is parked under the module's key from this
+      // version on, and still looked up by its whole name. Rows parked before
+      // keep the tail their name gives, which the name lookup already finds;
+      // a re-index parks them under their modules. Keep the definition in
+      // lockstep with schema.sql.
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_unresolved_failed_module_name ON unresolved_refs(status, reference_name) WHERE status = 'failed' AND name_tail GLOB 'module:*';
+      `);
+    },
+  },
+  {
+    version: 16,
+    description: 'Retry a failed member reference through an import binding by its member: module-tail member index',
+    up: (db) => {
+      // A failed member reference through an import binding (`store.get`) is
+      // parked under the module's key from this version on, and still looked
+      // up by its member, the tail its name gives. Rows parked before keep
+      // that tail, which the tail lookup already finds; a re-index parks
+      // them under their modules. Keep the definition in lockstep with
+      // schema.sql: the expression is MEMBER_TAIL_SQL.
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_unresolved_failed_module_member ON unresolved_refs(status, ${MEMBER_TAIL_SQL}) WHERE ${MODULE_PARKED_SQL};
+      `);
+    },
+  },
+  // --- VBA fork migrations, re-stacked above upstream's chain ---
+  // Upstream v1.6.5 owns 9-16. The fork used to number these two columns 9
+  // and 10 (fork v3.0.0); they now live at 17 and 18. A database the fork
+  // migrated under its old numbering already has both columns, which is why
+  // every fork migration guards its column, and why `reconcileForkSchema`
+  // below re-applies the upstream 9/10 effects such a database skipped.
+  {
+    version: 17,
+    description:
       'Add nodes.metadata — persisted extractor annotations for first-class symbol metadata (VBA fork)',
     up: (db) => {
-      // Fork migration re-stacked above upstream's v6–v8. ALTER TABLE has no
-      // IF NOT EXISTS, so guard the column for idempotency — a database created
-      // from the current schema.sql already has it (matters when migrations are
-      // re-run from an older recorded version). Keep in lockstep with schema.sql.
-      const cols = db.prepare('PRAGMA table_info(nodes)').all() as Array<{ name: string }>;
-      if (!cols.some((c) => c.name === 'metadata')) {
+      // ALTER TABLE has no IF NOT EXISTS, so guard the column for idempotency —
+      // a database created from the current schema.sql, or one migrated under
+      // the fork's old numbering (then v9), already has it. Keep in lockstep
+      // with schema.sql.
+      if (!hasColumn(db, 'nodes', 'metadata')) {
         db.exec('ALTER TABLE nodes ADD COLUMN metadata TEXT');
       }
     },
   },
   {
-    version: 10,
+    version: 18,
     description:
-      'Add unresolved_refs.metadata — persist extractor annotations (e.g. synthesizedBy) so resolved edges carry provenance (VBA test-manifest)',
+      'Add unresolved_refs.metadata — persist extractor annotations (e.g. synthesizedBy) so resolved edges carry provenance (VBA fork)',
     up: (db) => {
-      // ALTER TABLE has no IF NOT EXISTS, so guard the column for idempotency —
-      // a database created from the current schema.sql already has it. Keep in
-      // lockstep with schema.sql.
-      const cols = db.prepare('PRAGMA table_info(unresolved_refs)').all() as Array<{ name: string }>;
-      if (!cols.some((c) => c.name === 'metadata')) {
+      // Same guard as v17; the fork's old numbering called this v10.
+      if (!hasColumn(db, 'unresolved_refs', 'metadata')) {
         db.exec('ALTER TABLE unresolved_refs ADD COLUMN metadata TEXT');
       }
     },
   },
 ];
+
+function hasColumn(db: SqliteDatabase, table: string, column: string): boolean {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  return cols.some((c) => c.name === column);
+}
+
+function hasTable(db: SqliteDatabase, table: string): boolean {
+  return db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(table) !== undefined;
+}
+
+/**
+ * Reconcile a database the VBA fork migrated under its OLD numbering.
+ *
+ * Fork v3.0.0 recorded schema versions 9 (`nodes.metadata`) and 10
+ * (`unresolved_refs.metadata`), the same numbers upstream v1.6.5 uses for
+ * `files.generated` (9) and the synthesis-inputs table (10). Such a database
+ * reports version 9 or 10, so `runMigrations` alone would skip upstream's 9
+ * and 10. The decision is made from what the database CONTAINS, never from
+ * the version number: a missing `files.generated` column re-applies upstream
+ * 9, a missing `synthesis_inputs` table re-applies upstream 10. Both are
+ * idempotent, so a genuine upstream database (which has both) is untouched.
+ * Exported for tests.
+ */
+export function reconcileForkSchema(db: SqliteDatabase, fromVersion: number): void {
+  // Below 9 the ordinary chain runs upstream 9 and 10 itself.
+  if (fromVersion < 9) return;
+  db.transaction(() => {
+    for (const migration of migrations) {
+      if (migration.version === 9 && !hasColumn(db, 'files', 'generated')) migration.up(db);
+      if (migration.version === 10 && fromVersion >= 10 && !hasTable(db, 'synthesis_inputs')) migration.up(db);
+    }
+  }, { immediate: true })();
+}
 
 /**
  * Get the current schema version from the database
@@ -207,8 +409,22 @@ function recordMigration(db: SqliteDatabase, version: number, description: strin
 
 /**
  * Run all pending migrations
+ *
+ * Another process may be opening the same index right now and running them
+ * too (#2980), so `fromVersion`, read before, can be out of date by the time a
+ * migration runs. Each one runs in a transaction that takes the write lock up
+ * front, waiting out a process already migrating, and reads the version again
+ * there, skipping a migration that process has applied. Before, the second
+ * process applied it again and its open failed: recording the version broke
+ * the version's uniqueness, or a migration that reads first got SQLITE_BUSY.
+ * `fromVersion` stays a floor: a database built from schema.sql records only
+ * v1 and the current version, and a rewound one replays what is above it.
  */
 export function runMigrations(db: SqliteDatabase, fromVersion: number): void {
+  // VBA fork: heal a database migrated under the fork's old 9/10 numbering
+  // before the ordinary chain (it would skip upstream's 9 and 10 otherwise).
+  reconcileForkSchema(db, fromVersion);
+
   const pending = migrations.filter((m) => m.version > fromVersion);
 
   if (pending.length === 0) {
@@ -221,9 +437,10 @@ export function runMigrations(db: SqliteDatabase, fromVersion: number): void {
   // Run each migration in a transaction
   for (const migration of pending) {
     db.transaction(() => {
+      if (Math.max(fromVersion, getCurrentVersion(db)) >= migration.version) return;
       migration.up(db);
       recordMigration(db, migration.version, migration.description);
-    })();
+    }, { immediate: true })();
   }
 }
 

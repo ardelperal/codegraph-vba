@@ -12,6 +12,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+
+## [3.1.0] - 2026-11-29
+
 ### Highlights
 
 - **Synced with upstream CodeGraph v1.6.5.** Everything upstream shipped from 1.5.0 to 1.6.5 is now in the fork, and your VBA / Access / Dysflow indexing works exactly as before. Upstream's own notes: [CodeGraph CHANGELOG](https://github.com/colbymchenry/codegraph/blob/v1.6.5/CHANGELOG.md).
@@ -335,3 +338,4 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 [2.2.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.2.0
 [2.3.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.3.0
 [3.0.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v3.0.0
+[3.1.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v3.1.0

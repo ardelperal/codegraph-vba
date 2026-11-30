@@ -22,6 +22,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - VBA calls and property reads/writes now link even when their case differs from the declaration, such as `a.idcalc` for `IDCalc`, or a call on a variable declared `As EXPEDIENTE` reaching the class `Expediente`; an ambiguous match is still left unlinked. (#346)
 - After `codegraph-vba sync`, a VBA property access or saved-query name that had no target now links once a later edit adds the missing `Property Get`/`Let`/`Set` or query, in any case, without re-indexing the file that uses it. Fixes part of #336. (#346)
 
+**Reindex needed:** run `codegraph-vba index` on existing projects to see the new VBA edges.
+
 ## [3.1.0] - 2026-11-29
 
 ### Highlights

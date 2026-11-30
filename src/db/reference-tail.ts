@@ -59,6 +59,15 @@ export function referenceNameTail(referenceName: string, referenceKind?: string)
   return idx >= 0 ? base.slice(idx + 1) : base;
 }
 
+/**
+ * Issue #346: the key VBA compares a name by. VBA names ignore case, and this
+ * lowers the way SQLite's `lower()` does (ASCII only), so a JS-side
+ * comparison agrees with a `lower(name)` / `lower(name_tail)` read.
+ */
+export function vbaNameKey(name: string): string {
+  return name.replace(/[A-Z]+/g, (m) => m.toLowerCase());
+}
+
 /** A file name with an extension: 'price.liquid', 'icon.logo.liquid', 'about.tsx' — not 'x.component#Name'. */
 const FILE_NAME = /^[\w$@+~.-]+\.[A-Za-z][A-Za-z0-9]*$/;
 

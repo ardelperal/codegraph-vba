@@ -12,6 +12,9 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+
+## [3.2.0] - 2026-11-30
+
 ### New Features
 
 - New `codegraph-vba dead-code` command lists code nothing in your project reaches, and on Access it leaves out event procedures, functions your forms' expressions or SQL call, `Implements` members and Dysflow test modules, while public procedures in standard modules are listed apart as "public, possibly external" (#344).
@@ -350,3 +353,4 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 [2.3.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v2.3.0
 [3.0.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v3.0.0
 [3.1.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v3.1.0
+[3.2.0]: https://github.com/ardelperal/codegraph-vba/releases/tag/v3.2.0

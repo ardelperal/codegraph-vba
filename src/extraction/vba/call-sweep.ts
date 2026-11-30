@@ -5,9 +5,17 @@
  * call-sites, Me/Forms control refs, SQL wrappers, statement/qualified calls,
  * `Set x = New …` late-instantiation, `DoCmd.Open*`, and TempVars.
  */
-import { PROC_RE, PROCEDURE_END_RE, PRIMITIVE_TYPES, isVbaKeyword } from './constants';
+import {
+  PROC_RE,
+  PROCEDURE_END_RE,
+  PRIMITIVE_TYPES,
+  CALL_KEYWORD_BLACKLIST,
+  RUNTIME_RECEIVER_BLACKLIST,
+  isVbaKeyword,
+} from './constants';
+import { isRuntimeObject } from './runtime-objects';
 import { maskStringContent } from './text-utils';
-import { ProcInfo, VbaClassifier } from './context';
+import { ProcInfo, VbaClassifier, VbaExtractorContext } from './context';
 import { defineRule, runRules, VbaExtractionRule } from './rules';
 import {
   scanRaiseEvents,
@@ -21,6 +29,7 @@ import {
   detectWithMemberCall,
   scanMemberAccess,
   singleLineIfCondition,
+  undeclaredReceiverKind,
 } from './calls';
 import { scanMeControlReferences, scanFormsBang } from './controls';
 import { scanModuleVariableReferences } from './module-vars';
@@ -54,6 +63,58 @@ const SET_NEW_RE =
  */
 const SET_CALL_RE =
   /\bSet\s+(\p{L}[\p{L}\p{N}_]*)\s*=\s*(\p{L}[\p{L}\p{N}_]*)\s*(?:\(|$)/iu;
+
+/**
+ * Issue #345: `Set <var> = [<Module>.]<Factory>[(...)]` — the right-hand
+ * side of any `Set` (groups: (1) variable, (2) the rest of the statement).
+ * A factory this file does not define types an `Object` / `Variant`
+ * variable through the resolver; any other `Set` clears that binding.
+ */
+const SET_ANY_RE = /\bSet\s+(\p{L}[\p{L}\p{N}_]*)\s*=\s*(.*)$/iu;
+const SET_FACTORY_RHS_RE =
+  /^(?:(\p{L}[\p{L}\p{N}_]*)\s*\.\s*)?(\p{L}[\p{L}\p{N}_]*)\s*(?:\(|$)/iu;
+
+/** Issue #345: `With .Hijo[.Nieto]` — a subject relative to the enclosing one. */
+const WITH_RELATIVE_CHAIN_RE = /^(?:\.(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*))+$/u;
+/** Issue #345: `With a.Hijo[.Nieto]` written as nothing but the chain. */
+const WITH_FULL_CHAIN_RE =
+  /^(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*)(?:\.(?:\[[^\]]+\]|\p{L}[\p{L}\p{N}_]*))+$/u;
+
+/**
+ * Issue #345: record (or clear) the factory binding a `Set` statement makes.
+ * Only an `Object` / `Variant` local is bound, and only to a factory this
+ * file does not define (a same-file one is the `set-call` rule's), written
+ * bare or qualified by a module name this file does not declare.
+ */
+function trackFactoryBinding(ctx: VbaExtractorContext, proc: ProcInfo, scanLine: string): void {
+  const m = SET_ANY_RE.exec(scanLine);
+  if (!m) return;
+  const varName = m[1] ?? '';
+  const procKey = String(proc.startLine);
+  ctx.setFactoryBinding(procKey, varName, undefined);
+  const rhs = SET_FACTORY_RHS_RE.exec((m[2] ?? '').trim());
+  if (!rhs) return;
+  const module = rhs[1];
+  const factory = rhs[2] ?? '';
+  if (!factory || /^(?:new|nothing|me)$/i.test(factory) || (module && /^new$/i.test(module))) return;
+  const entry = ctx.lookupLocalVarType(varName);
+  if (!entry || entry.qualified || entry.isArray) return;
+  const outer = entry.outer.toLowerCase();
+  if (outer !== 'object' && outer !== 'variant') return;
+  if (module) {
+    if (undeclaredReceiverKind(ctx, proc, module) !== 'global') return;
+  } else if (
+    ctx.hasSameFileProc(factory) ||
+    ctx.lookupLocalVarType(factory) ||
+    ctx.isProcLocalName(procKey, factory) ||
+    isRuntimeObject(factory) ||
+    RUNTIME_RECEIVER_BLACKLIST.has(factory) ||
+    CALL_KEYWORD_BLACKLIST.has(factory)
+  ) {
+    return;
+  }
+  ctx.setFactoryBinding(procKey, varName, { factory, ...(module ? { module } : {}) });
+}
 
 /** Issue #43: track the receiver for `With <expr>` / `End With` blocks. */
 const WITH_START_RE = /^\s*With\b\s+(.+?)\s*$/iu;
@@ -187,13 +248,27 @@ export const RULES: readonly VbaExtractionRule<unknown>[] = [
       const meField = /^Me\s*\.\s*(?:\[([^\]]+)\]|(\p{L}[\p{L}\p{N}_]*))\s*$/iu.exec(
         (m[1] ?? '').trim(),
       );
+      // Issue #345: the parallel chain stack keeps what the member-access
+      // scan can still type: `Me.Prop`, and `.Hijo` composed onto the
+      // enclosing subject. See `ctx.vbaWithChainStack`.
+      const raw = (m[1] ?? '').trim();
+      const enclosingChain = ctx.vbaWithChainStack[ctx.vbaWithChainStack.length - 1] ?? '';
       if (meField) {
         const field = meField[1] ?? meField[2] ?? '';
         const subject = ctx.lookupModuleVarType(field) ? field : '';
         ctx.vbaWithStack.push(subject);
+        ctx.vbaWithChainStack.push(subject || `Me.${meField[1] ? `[${field}]` : field}`);
         return subject ? { receiver: subject } : null;
       }
-      ctx.vbaWithStack.push(receiver ? (chain ? chain[0] : receiver) : '');
+      const legacy = receiver ? (chain ? chain[0] : receiver) : '';
+      ctx.vbaWithStack.push(legacy);
+      if (WITH_RELATIVE_CHAIN_RE.test(raw)) {
+        ctx.vbaWithChainStack.push(enclosingChain ? `${enclosingChain}${raw}` : '');
+      } else if (chain) {
+        ctx.vbaWithChainStack.push(WITH_FULL_CHAIN_RE.test(raw) ? chain[0] : '');
+      } else {
+        ctx.vbaWithChainStack.push(legacy);
+      }
       if (!receiver) return null;
       return { receiver };
     },
@@ -208,6 +283,7 @@ export const RULES: readonly VbaExtractionRule<unknown>[] = [
     terminal: true,
     emit: (_m, ctx) => {
       ctx.vbaWithStack.pop();
+      ctx.vbaWithChainStack.pop();
       return { kind: 'with-end' as const };
     },
   }),
@@ -337,6 +413,11 @@ export function createCallsAndSqlClassifier(
       this.count += runRules(RULES, ctx, line, callScanLine, lineNum, {
         'inside-procedure': stack.length > 0,
       });
+      if (stack.length > 0) {
+        for (const scanLine of procStartBodyClauses ?? splitSingleLineIfClauses(callScanLine)) {
+          trackFactoryBinding(ctx, stack[stack.length - 1]!, scanLine);
+        }
+      }
 
       // Don't scan call sites on the line that declares the procedure — it
       // would match the proc name itself in `Sub Outer()`.
@@ -402,9 +483,11 @@ export function createCallsAndSqlClassifier(
         // Issue #334: the receiver a `.Member` access on this line belongs
         // to. On a `With .Hijo` line the rule above has already pushed the
         // new frame, but `.Hijo` itself reads the ENCLOSING subject.
+        // Issue #345: read from the chain stack, which agrees with
+        // `vbaWithStack` except where only a chain can type the subject.
         const memberWithReceiver = WITH_START_RE.test(stmtScanLine)
-          ? ctx.vbaWithStack[ctx.vbaWithStack.length - 2]
-          : ctx.vbaWithStack[ctx.vbaWithStack.length - 1];
+          ? ctx.vbaWithChainStack[ctx.vbaWithChainStack.length - 2]
+          : ctx.vbaWithChainStack[ctx.vbaWithChainStack.length - 1];
         // Issue #334: `splitSingleLineIfClauses` keeps only the body of a
         // single-line `If … Then …`; its condition is still a read.
         const ifCondition = stmtProcStartBodyClauses

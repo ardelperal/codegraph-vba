@@ -307,6 +307,14 @@ export class VbaExtractorContext {
   public procLocalNames = new Map<string, Set<string>>();
 
   /**
+   * Issue #345: whether the file declares `Option Explicit`. Only then is a
+   * name the file never declares known not to be an implicit local, so only
+   * then is it offered to the resolver as a possible Public variable of a
+   * standard module (`receiverHead: 'global'`).
+   */
+  public optionExplicit = false;
+
+  /**
    * Class-name prefix for `qualifiedName` composition.
    *
    * B3 (hueco 5): for `.cls` files every function node's `qualifiedName`
@@ -502,6 +510,27 @@ export class VbaExtractorContext {
    * Issue #153 RULES-table refactor.
    */
   public vbaWithStack: string[] = [];
+
+  /**
+   * Issue #345: the receiver CHAIN of each open `With` block, parallel to
+   * `vbaWithStack` (pushed and popped by the same rules). It differs only
+   * where `vbaWithStack` holds the empty string because the subject is not a
+   * typed local: `With Me.Prop` keeps `Me.Prop`, and `With .Hijo` inside
+   * `With a` keeps `a.Hijo`. Only the member-access scan reads it, so the
+   * `member-with` unresolved rows and the statement-call paths that read
+   * `vbaWithStack` are unchanged.
+   */
+  public vbaWithChainStack: string[] = [];
+
+  /**
+   * Issue #345: `Set x = [Module.]Factory(...)` where `Factory` is not in
+   * this file and `x` is declared `Object` / `Variant`. The factory's return
+   * type is only known to the resolver, so the member-access scan stamps the
+   * factory on the stub and the resolver types it. Keyed like
+   * `localVarTypeMap` (procedure `startLine`), then lowercase variable name.
+   * Any other `Set x = ...` on the variable clears its binding.
+   */
+  public factoryVarBindings = new Map<string, Map<string, { factory: string; module?: string }>>();
 
   /** Local event name (lowercase) → event node for `RaiseEvent` edge emission. */
   public localEvents = new Map<string, Node>();
@@ -1031,6 +1060,73 @@ export class VbaExtractorContext {
     }
     const moduleBucket = this.localVarTypeMap.get('module');
     return moduleBucket?.get(lower);
+  }
+
+  /**
+   * Issue #345: true when the procedure `procKey` declares `name` itself (a
+   * parameter, typed or not, or a body `Dim`). Such a name never means a
+   * module-level variable of another file.
+   */
+  public isProcLocalName(procKey: string, name: string): boolean {
+    return this.procLocalNames.get(procKey)?.has(name.toLowerCase()) ?? false;
+  }
+
+  /**
+   * Issue #345: the project-class type a same-file `Function` or
+   * `Property Get` named `name` declares as its return type, or undefined
+   * when there is no such procedure, it returns a primitive / qualified
+   * type, or its same-named procedures disagree.
+   */
+  public sameFileReturnType(name: string): string | undefined {
+    const lower = name.replace(/^\[|\]$/g, '').toLowerCase();
+    let found: string | undefined;
+    for (const [procName, procs] of this.localProcs) {
+      if (procName.toLowerCase() !== lower) continue;
+      for (const proc of procs) {
+        const meta = this.functionNodeByStartLine.get(proc.startLine)?.metadata as
+          | Record<string, unknown>
+          | undefined;
+        if (!meta || (meta.accessor !== undefined && meta.accessor !== 'get')) continue;
+        if (meta.accessor === undefined && meta.procKind !== 'function') continue;
+        const ret = meta.returnType;
+        if (typeof ret !== 'string' || !ret || PRIMITIVE_TYPES.has(ret.toLowerCase())) return undefined;
+        if (found !== undefined && found.toLowerCase() !== ret.toLowerCase()) return undefined;
+        found = ret;
+      }
+    }
+    return found;
+  }
+
+  /** Issue #345: whether this file declares a procedure named `name` (any kind). */
+  public hasSameFileProc(name: string): boolean {
+    const lower = name.replace(/^\[|\]$/g, '').toLowerCase();
+    for (const procName of this.localProcs.keys()) {
+      if (procName.toLowerCase() === lower) return true;
+    }
+    return false;
+  }
+
+  /** Issue #345: the factory binding of `name` in procedure `procKey`, if any. */
+  public lookupFactoryBinding(procKey: string, name: string): { factory: string; module?: string } | undefined {
+    return this.factoryVarBindings.get(procKey)?.get(name.toLowerCase());
+  }
+
+  /** Issue #345: set (or, with `binding` undefined, clear) a factory binding. */
+  public setFactoryBinding(
+    procKey: string,
+    name: string,
+    binding: { factory: string; module?: string } | undefined,
+  ): void {
+    let bucket = this.factoryVarBindings.get(procKey);
+    if (!binding) {
+      bucket?.delete(name.toLowerCase());
+      return;
+    }
+    if (!bucket) {
+      bucket = new Map();
+      this.factoryVarBindings.set(procKey, bucket);
+    }
+    bucket.set(name.toLowerCase(), binding);
   }
 
   /**

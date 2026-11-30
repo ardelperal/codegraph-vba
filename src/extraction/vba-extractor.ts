@@ -385,6 +385,11 @@ export class VbaExtractor {
       // each line in stable order. The split count drops from 6+ (one per
       // sweep) to 1; the walk count is 2 over the same `lines` array.
       // `hasAnySymbols` is derived from each classifier's `count`.
+      // Issue #345: under `Option Explicit` a name the file never declares
+      // cannot be an implicit local, so it may be read as another module's
+      // Public variable. Read from the raw source: comment stripping drops
+      // `Option` directives.
+      this.ctx.optionExplicit = /^[ \t]*Option[ \t]+Explicit\b/im.test(this.source);
       const lines = uncommented.split('\n');
       const proceduresCls = createProceduresClassifier();
       const classifiers: VbaClassifier[] = [

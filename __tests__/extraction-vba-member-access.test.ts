@@ -176,15 +176,18 @@ describe('VBA member access edges (#334)', () => {
     const cg = await buildProject(FILES);
     const hijoGet = fn(cg, 'Anexo.Hijo', 'get');
     expect(callerNames(cg, hijoGet)).toContain('Encadenado');
-    // `a.Hijo.IDCalc` reads Otra.IDCalc through an untyped intermediate:
-    // it must not be linked to Anexo.IDCalc.
+    // `a.Hijo.IDCalc` reads Otra.IDCalc (issue #345 types the hop through
+    // `Property Get Hijo() As Otra`): it must not be linked to Anexo.IDCalc.
+    expect(callerNames(cg, fn(cg, 'Otra.IDCalc'))).toContain('Encadenado');
     expect(callerNames(cg, fn(cg, 'Anexo.IDCalc'))).not.toContain('Encadenado');
   });
 
   it('G2: member calls resolve to the receiver class, never to another class sharing the name', async () => {
     const cg = await buildProject(FILES);
     expect(callerNames(cg, fn(cg, 'Anexo.Registrar'))).toEqual(['ConWith', 'WithAnidado']);
-    expect(callerNames(cg, fn(cg, 'Otra.Registrar'))).toEqual(['LlamaOtra']);
+    // Issue #345: `.Registrar` inside `With .Hijo` (in `With a`) is Otra's,
+    // typed through `Property Get Hijo() As Otra`.
+    expect(callerNames(cg, fn(cg, 'Otra.Registrar'))).toEqual(['LlamaOtra', 'WithAnidado']);
   });
 
   it('G2: an untyped receiver is never joined to a class by name; it stays a failed unresolved reference', async () => {

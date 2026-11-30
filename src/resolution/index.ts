@@ -93,6 +93,7 @@ import { normalizeAccessObjectName } from './vba-access-object-name';
 import { generateNodeId } from '../extraction/tree-sitter-helpers';
 import { isExactVbaFilesystemStatementReference } from '../extraction/vba/filesystem-statements';
 import { accessorMatches } from '../extraction/vba/calls';
+import { vbaNameKey } from '../db/reference-tail';
 import { isExpressionBuiltin } from '../extraction/vba/expression-udf-scan';
 
 /**
@@ -116,7 +117,8 @@ function isVbaEarlyRoutedRef(ref: { metadata?: Record<string, unknown> }): boole
     isVbaUdfRef(ref) ||
     (by === 'vba-me-control' && !!ref.metadata?.siblingPath) ||
     by === 'vba-module-var' ||
-    by === 'vba-query-name';
+    by === 'vba-query-name' ||
+    by === 'vba-member-access';
 }
 
 /**
@@ -134,10 +136,14 @@ function flipsToVbaExpressionHandler(ref: { referenceKind: string; metadata?: Re
  * the form/query extractor recreates these refs only when its OWN file
  * changes, and their edges carry no `refName` resurrection stamp, so the row
  * is what rebuilds the edge after the target procedure's file is re-indexed.
+ * Issue #346: the same holds for a member access parked by
+ * `resolveVbaCallStubs` — only its caller's re-extraction recreates its stub.
  */
 function keepsResolvedVbaExpressionRow(ref: { metadata?: Record<string, unknown> }): boolean {
-  return ref.metadata?.synthesizedBy === 'vba-expression-handler' || isVbaUdfRef(ref);
+  return ref.metadata?.synthesizedBy === 'vba-expression-handler' || isVbaUdfRef(ref) ||
+    ref.metadata?.synthesizedBy === 'vba-member-access';
 }
+
 
 /**
  * Outcome of resolving a single VBA call-stub (issue #110). Recorded on the
@@ -169,6 +175,105 @@ function isVbaMemberAccessStub(stub: Node): boolean {
 interface StubResolution {
   decision: RepointDecision;
   target?: Node;
+}
+
+/** The node reads the VBA call-stub target lookup needs; the stub pass and the resolver context both provide them. */
+interface VbaStubLookup {
+  byQualifiedName(qualifiedName: string): Node[];
+  byName(name: string): Node[];
+  byLowerName(lowerName: string): Node[];
+}
+
+/**
+ * Resolve a VBA qualified call `${receiver}.${member}` to its real target —
+ * the strategy of `resolveVbaCallStubs` (#12b), shared with the retry of a
+ * member access parked as `failed` (#346):
+ *  1. exact `qualifiedName` (class-typed stubs land here — see #12a's
+ *     resolved-type rename), then the same comparison without case when the
+ *     exact lookup finds nothing: VBA ignores case, so `a.idcalc` names
+ *     `Anexo.IDCalc` (#346);
+ *  2. the `.bas`-qualified fallback, by the member's name (again exact first,
+ *     then without case) in the `.bas` file whose module is `receiver`.
+ * A case-insensitive step only runs when its exact form finds nothing, so a
+ * target the exact lookup reached is reached the same way. Two or more
+ * candidates at a step decline as ambiguous.
+ */
+function resolveVbaQualifiedTarget(
+  lookup: VbaStubLookup,
+  qualifiedName: string,
+  access: unknown,
+  excluded: (n: Node) => boolean,
+): StubResolution {
+  // Issue #334: a member access carries the accessor it touches. `get`
+  // accepts a `Property Get` or a plain Sub/Function; `let`/`set` accept
+  // only their own accessor, so a write never lands on the Get.
+  const memberAccess = access === 'get' || access === 'let' || access === 'set';
+  const isRealCandidate = (n: Node) =>
+    !excluded(n) &&
+    n.kind === 'function' &&
+    n.language === 'vba' &&
+    (!memberAccess || accessorMatches(access, n.metadata?.accessor));
+
+  // `qualifiedName` is `${receiver}.${member}`. The receiver drives the
+  // runtime-object classification when no real target is found (#110).
+  const dot = qualifiedName.indexOf('.');
+  const receiver = dot > 0 ? qualifiedName.slice(0, dot) : qualifiedName;
+
+  // #110: the two-step name resolution runs FIRST. A runtime-object receiver
+  // that ALSO has a real user declaration (a "shadow" class/module named,
+  // e.g., `DAO`) is repointed here like any other real symbol (FR-2.1) — so
+  // the runtime-object skip below only fires when NO real target exists,
+  // which is exactly the noise the consumer's `stub=true` lint wants gone.
+  const decline = (): StubResolution => ({
+    decision: isRuntimeObject(receiver) ? 'declined-runtime' : 'declined-not-found',
+  });
+
+  // Step 1: exact qualifiedName match, then without case (#346).
+  let exact = lookup.byQualifiedName(qualifiedName).filter(isRealCandidate);
+  if (exact.length === 0) {
+    const key = vbaNameKey(qualifiedName);
+    const tail = qualifiedName.slice(qualifiedName.lastIndexOf('.') + 1);
+    exact = tail
+      ? lookup.byLowerName(vbaNameKey(tail)).filter((n) => isRealCandidate(n) && vbaNameKey(n.qualifiedName) === key)
+      : [];
+  }
+  if (exact.length === 1) return { decision: 'reponted-to-real', target: exact[0]! };
+  if (exact.length >= 2) return { decision: 'declined-ambiguous' };
+
+  // Step 2: `.bas`-qualified fallback. The `receiver` didn't resolve to a
+  // project-class type at extraction time (kept as raw receiver text —
+  // the `.bas`-qualified-call case, since the extractor's
+  // `resolveReceiverType` only substitutes for DECLARED local class vars).
+  if (dot <= 0) return decline();
+  const member = qualifiedName.slice(dot + 1);
+  if (!member) return decline();
+
+  // Bare-name candidates in ANY `.bas` file — real `.bas` function
+  // qualifiedNames carry no module prefix (unlike `.cls` methods), so a
+  // bare-name lookup is the only way to find them.
+  const inBas = (n: Node) => isRealCandidate(n) && n.filePath.toLowerCase().endsWith('.bas');
+  const memberCandidates = lookup.byName(member).filter(inBas);
+  // #346: and without case, read only when the exact name narrows to none.
+  const lowerCandidates = (): Node[] => lookup.byLowerName(vbaNameKey(member)).filter(inBas);
+  if (memberCandidates.length === 0 && lowerCandidates().length === 0) return decline();
+
+  // Narrow to the `.bas` file(s) whose module identity (VB_Name, i.e. the
+  // sibling `module` node's name) equals `receiver`, case-insensitive —
+  // `.bas` calls are always `Module.Member`, so `receiver` IS the target
+  // module's own name.
+  const moduleFiles = new Set(
+    lookup
+      .byLowerName(receiver.toLowerCase())
+      .filter((n) => n.kind === 'module' && n.language === 'vba')
+      .map((n) => n.filePath),
+  );
+  if (moduleFiles.size === 0) return decline();
+
+  let narrowed = memberCandidates.filter((n) => moduleFiles.has(n.filePath));
+  if (narrowed.length === 0) narrowed = lowerCandidates().filter((n) => moduleFiles.has(n.filePath));
+  if (narrowed.length === 1) return { decision: 'reponted-to-real', target: narrowed[0]! };
+  if (narrowed.length >= 2) return { decision: 'declined-ambiguous' };
+  return decline(); // 0 after narrowing — runtime-object or genuine miss
 }
 
 /** Node kinds that can declare supertypes (extends/implements). */
@@ -1835,7 +1940,42 @@ export class ReferenceResolver {
     if (ref.metadata?.synthesizedBy === 'vba-query-name') {
       return matchVbaQueryName(ref, this.context);
     }
+    // Issue #346: a member access whose stub `resolveVbaCallStubs` found no
+    // accessor for, parked as `failed` so a sync that adds the accessor can
+    // link it. Only the stub pass's own lookup may answer it: a generic name
+    // match would ignore the accessor and the receiver's class.
+    if (ref.metadata?.synthesizedBy === 'vba-member-access') {
+      return this.matchVbaMemberAccess(ref);
+    }
     return undefined;
+  }
+
+  /**
+   * Issue #346: link a parked member access (see `parkVbaMemberAccess`) the
+   * way `resolveVbaCallStubs` links its stub, or decline. An edge the caller
+   * already has onto that target stays the only one (the stub pass's F1
+   * collapse); the row is kept either way (`keepsResolvedVbaExpressionRow`).
+   */
+  private matchVbaMemberAccess(ref: UnresolvedRef): ResolvedRef | null {
+    const ctx = this.context;
+    const resolution = resolveVbaQualifiedTarget(
+      {
+        byQualifiedName: (qn) => ctx.getNodesByQualifiedName(qn),
+        byName: (name) => ctx.getNodesByName(name),
+        byLowerName: (name) => ctx.getNodesByLowerName(name),
+      },
+      ref.referenceName,
+      ref.metadata?.access,
+      (n) => n.metadata?.stub === true,
+    );
+    if (resolution.decision !== 'reponted-to-real' || !resolution.target) return null;
+    if (this.queries.edgeExists(ref.fromNodeId, resolution.target.id, 'calls')) return null;
+    return {
+      original: ref,
+      targetNodeId: resolution.target.id,
+      confidence: 0.9,
+      resolvedBy: 'qualified-name',
+    };
   }
 
   resolveOne(ref: UnresolvedRef): ResolvedRef | null {
@@ -2565,7 +2705,8 @@ export class ReferenceResolver {
         source: expressionHandler ? t.targetNodeId : ref.original.fromNodeId,
         target: expressionHandler ? ref.original.fromNodeId : t.targetNodeId,
         kind,
-        ...(ref.original.metadata?.synthesizedBy === 'vba-source-object' || expressionHandler || udfRef
+        ...(ref.original.metadata?.synthesizedBy === 'vba-source-object' || expressionHandler || udfRef ||
+          ref.original.metadata?.synthesizedBy === 'vba-member-access'
           ? { provenance: 'heuristic' as const }
           : {}),
         line: ref.original.line,
@@ -2663,6 +2804,18 @@ export class ReferenceResolver {
                 ...(ref.original.metadata.errorChannel
                   ? { errorChannel: true }
                   : {}),
+              }
+            : {}),
+          // Issue #346: a parked member access links with the metadata its
+          // repointed stub edge carries after a full index.
+          ...(ref.original.metadata?.synthesizedBy === 'vba-member-access'
+            ? {
+                synthesizedBy: 'vba-member-access',
+                stub: false,
+                receiverType: ref.original.metadata.receiverType,
+                member: ref.original.metadata.member,
+                access: ref.original.metadata.access,
+                repointDecision: 'reponted-to-real',
               }
             : {}),
           ...(ref.original.metadata?.synthesizedBy === 'vba-me-control'
@@ -4952,6 +5105,8 @@ export class ReferenceResolver {
     // with a DB `edgeExists` check (for rows that predate this pass) to
     // decide collapse-vs-repoint per incoming edge.
     const seenTuples = new Set<string>();
+    const parked = new Set<string>();
+    const declaredClasses = new Map<string, boolean>();
     let repointedCount = 0;
 
     for (const stub of stubs) {
@@ -4967,6 +5122,10 @@ export class ReferenceResolver {
           resolution.decision === 'declined-not-found' &&
           isVbaMemberAccessStub(stub)
         ) {
+          // Issue #346 (#336 item 1): the access itself is kept, as a
+          // `failed` reference a sync retries when a changed file declares
+          // the member — the stub node is not.
+          this.parkVbaMemberAccess(stub, incoming, parked, declaredClasses);
           for (const edge of incoming) {
             if (edge.id !== undefined) this.queries.deleteEdgeById(edge.id);
           }
@@ -5292,81 +5451,89 @@ export class ReferenceResolver {
 
   /**
    * Resolve a single VBA call-stub node to its real target, or `null` when
-   * unresolvable/ambiguous. See `resolveVbaCallStubs` for the two-step
+   * unresolvable/ambiguous. See `resolveVbaQualifiedTarget` for the two-step
    * strategy (exact qualifiedName match, then `.bas` module-scoped
-   * fallback).
+   * fallback; each without case when the exact form finds nothing, #346).
    */
   private resolveVbaCallStubTarget(stub: Node, stubIds: Set<string>): StubResolution {
-    // Issue #334: a member-access stub carries the accessor it touches.
-    // `get` accepts a `Property Get` or a plain Sub/Function; `let`/`set`
-    // accept only their own accessor, so a write never lands on the Get.
-    const memberAccess = isVbaMemberAccessStub(stub);
-    const matchesAccess = (n: Node): boolean =>
-      !memberAccess || accessorMatches(stub.metadata?.access, n.metadata?.accessor);
-    const isRealCandidate = (n: Node) =>
-      n.id !== stub.id &&
-      !stubIds.has(n.id) &&
-      n.kind === 'function' &&
-      n.language === 'vba' &&
-      matchesAccess(n);
-
-    // `stub.qualifiedName` is `${receiver}.${member}`. The receiver drives the
-    // runtime-object classification when no real target is found (#110).
-    const dot = stub.qualifiedName.indexOf('.');
-    const receiver = dot > 0 ? stub.qualifiedName.slice(0, dot) : stub.qualifiedName;
-
-    // #110: the two-step name resolution runs FIRST. A runtime-object receiver
-    // that ALSO has a real user declaration (a "shadow" class/module named,
-    // e.g., `DAO`) is repointed here like any other real symbol (FR-2.1) — so
-    // the runtime-object skip below only fires when NO real target exists,
-    // which is exactly the noise the consumer's `stub=true` lint wants gone.
-    const decline = (): StubResolution => ({
-      decision: isRuntimeObject(receiver) ? 'declined-runtime' : 'declined-not-found',
-    });
-
-    // Step 1: exact qualifiedName match (class-typed stubs land here — see
-    // #12a's resolved-type rename).
-    const exact = this.queries
-      .getNodesByQualifiedNameExact(stub.qualifiedName)
-      .filter(isRealCandidate);
-    if (exact.length === 1) return { decision: 'reponted-to-real', target: exact[0]! };
-    if (exact.length >= 2) return { decision: 'declined-ambiguous' };
-
-    // Step 2: `.bas`-qualified fallback. The `receiver` didn't resolve to a
-    // project-class type at extraction time (kept as raw receiver text —
-    // the `.bas`-qualified-call case, since the extractor's
-    // `resolveReceiverType` only substitutes for DECLARED local class vars).
-    if (dot <= 0) return decline();
-    const member = stub.qualifiedName.slice(dot + 1);
-    if (!member) return decline();
-
-    // Bare-name candidates in ANY `.bas` file — real `.bas` function
-    // qualifiedNames carry no module prefix (unlike `.cls` methods), so a
-    // bare-name lookup is the only way to find them.
-    const memberCandidates = this.queries
-      .getNodesByName(member)
-      .filter(
-        (n) =>
-          isRealCandidate(n) && n.filePath.toLowerCase().endsWith('.bas'),
-      );
-    if (memberCandidates.length === 0) return decline();
-
-    // Narrow to the `.bas` file(s) whose module identity (VB_Name, i.e. the
-    // sibling `module` node's name) equals `receiver`, case-insensitive —
-    // `.bas` calls are always `Module.Member`, so `receiver` IS the target
-    // module's own name.
-    const moduleFiles = new Set(
-      this.queries
-        .getNodesByLowerName(receiver.toLowerCase())
-        .filter((n) => n.kind === 'module' && n.language === 'vba')
-        .map((n) => n.filePath),
+    return resolveVbaQualifiedTarget(
+      {
+        byQualifiedName: (qn) => this.queries.getNodesByQualifiedNameExact(qn),
+        byName: (name) => this.queries.getNodesByName(name),
+        byLowerName: (name) => this.queries.getNodesByLowerName(name),
+      },
+      stub.qualifiedName,
+      isVbaMemberAccessStub(stub) ? stub.metadata?.access : undefined,
+      (n) => n.id === stub.id || stubIds.has(n.id),
     );
-    if (moduleFiles.size === 0) return decline();
+  }
 
-    const narrowed = memberCandidates.filter((n) => moduleFiles.has(n.filePath));
-    if (narrowed.length === 1) return { decision: 'reponted-to-real', target: narrowed[0]! };
-    if (narrowed.length >= 2) return { decision: 'declined-ambiguous' };
-    return decline(); // 0 after narrowing — runtime-object or genuine miss
+  /**
+   * Issue #346 (#336 item 1): park a member access whose class declares no
+   * accessor for it as a `failed` `calls` reference from each caller, so the
+   * #1240 retry links it once a sync adds the accessor — without the caller's
+   * file being re-extracted, which is the only thing that recreates its stub.
+   * Its tail is the member, the name the accessor's node will carry.
+   *
+   * Not parked: an access through a type the project does not declare (a
+   * library type such as `Recordset`, `Control` or `Form`, which only has the
+   * extractor's type placeholder) — no sync can add its accessor; a member
+   * the receiver's class declares as something other than a procedure (a
+   * public field, a constant) — the access is resolved, just not as a call;
+   * and a second access of the same member with the same accessor from the
+   * same caller, which the stub pass collapses into one edge (F1) anyway. The
+   * row follows its caller node (ON DELETE CASCADE).
+   */
+  private parkVbaMemberAccess(
+    stub: Node,
+    incoming: Edge[],
+    parked: Set<string>,
+    declaredClasses: Map<string, boolean>,
+  ): void {
+    const qualifiedName = stub.qualifiedName;
+    const dot = qualifiedName.lastIndexOf('.');
+    const member = qualifiedName.slice(dot + 1);
+    if (!member || dot <= 0) return;
+    // A class the project declares has members (`contains` edges); the
+    // placeholder the extractor makes for `Dim x As Recordset` has none.
+    const receiverKey = vbaNameKey(qualifiedName.slice(0, dot));
+    let declaredClass = declaredClasses.get(receiverKey);
+    if (declaredClass === undefined) {
+      declaredClass = this.queries
+        .getNodesByLowerName(receiverKey)
+        .some((n) => n.kind === 'class' && n.language === 'vba' && this.queries.getOutgoingEdges(n.id, ['contains']).length > 0);
+      declaredClasses.set(receiverKey, declaredClass);
+    }
+    if (!declaredClass) return;
+    const key = vbaNameKey(qualifiedName);
+    const declared = this.queries
+      .getNodesByLowerName(vbaNameKey(member))
+      .some((n) => n.language === 'vba' && n.kind !== 'function' && vbaNameKey(n.qualifiedName) === key);
+    if (declared) return;
+    const access = stub.metadata?.access;
+    const refs: Array<UnresolvedReference & { nameTail: string }> = [];
+    for (const edge of incoming) {
+      const once = [edge.source, key, String(access)].join('|');
+      if (parked.has(once)) continue;
+      parked.add(once);
+      refs.push({
+        fromNodeId: edge.source,
+        referenceName: qualifiedName,
+        referenceKind: 'calls',
+        line: edge.line ?? stub.startLine,
+        column: edge.column ?? stub.startColumn,
+        filePath: stub.filePath,
+        language: 'vba',
+        metadata: {
+          synthesizedBy: 'vba-member-access',
+          receiverType: edge.metadata?.receiverType,
+          member: edge.metadata?.member ?? member,
+          access,
+        },
+        nameTail: member,
+      });
+    }
+    this.queries.insertFailedReferences(refs);
   }
 
   /**

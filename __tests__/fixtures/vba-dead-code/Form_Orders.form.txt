@@ -1,0 +1,34 @@
+Version =21
+VersionRequired =20
+Checksum =-123456789
+Begin Form
+    Caption ="Orders"
+    RecordSource ="SELECT Id, CustomerLabel(Id) AS Label FROM tblOrders"
+    Width =7000
+    Height =4000
+    Begin CommandButton
+        Name ="cmdSave"
+        Caption ="Save"
+        Left =500
+        Top =500
+        Width =1500
+        Height =400
+    End
+    Begin CommandButton
+        Name ="cmdOpen"
+        Caption ="Open"
+        OnClick ="=OpenOrders()"
+        Left =2500
+        Top =500
+        Width =1500
+        Height =400
+    End
+    Begin TextBox
+        Name ="txtTotal"
+        ControlSource ="=CalcTotal([Id])"
+        Left =500
+        Top =1200
+        Width =1500
+        Height =300
+    End
+End

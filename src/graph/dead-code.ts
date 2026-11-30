@@ -104,6 +104,15 @@ import type CodeGraph from '../index';
 import type { EdgeKind, Node, NodeKind } from '../types';
 import { isTestFile } from '../search/query-utils';
 import { lexicalPathWithinRoot } from '../utils';
+import {
+  classifyVbaCandidates,
+  emptyVbaExclusions,
+  isVbaPublicStandardProcedure,
+  prepareVbaMentionText,
+  vbaMentionCount,
+  type VbaDeadCodeExclusions,
+  type VbaMentionText,
+} from './vba-dead-code';
 
 // =============================================================================
 // Caps and defaults
@@ -423,6 +432,23 @@ export interface DeadCodeReport {
    * available, and then the list is weaker than it looks.
    */
   corroborated: boolean;
+  /**
+   * The VBA / Access layer (issue #344, `./vba-dead-code.ts`). Always present;
+   * empty for a project with no VBA.
+   */
+  vba: {
+    /** How many VBA candidates each VBA-only rule removed. */
+    excluded: VbaDeadCodeExclusions;
+    /**
+     * `Public` procedures in standard modules that pass every other rule. A
+     * macro, another database or `Application.Run` may call them, so they are
+     * kept apart from {@link DeadCodeReport.entries}: "public, possibly
+     * external". Ranked like the list and capped by the same limit.
+     */
+    publicEntries: DeadCodeEntry[];
+    /** Public entries before the limit — always the real number. */
+    publicTotal: number;
+  };
 }
 
 export interface DeadCodeQuery {
@@ -497,6 +523,16 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
     ? new Set<string>()
     : cg.getLanguagesWithExports(candidates.map((row) => row.node.language));
 
+  // VBA records no export marker and Access runs code nothing calls (event
+  // procedures, design expressions, `Implements` members): its own rules run
+  // in place of the export rules, which would otherwise drop every VBA row.
+  const vbaExcluded = emptyVbaExclusions();
+  const vbaReasons = classifyVbaCandidates(
+    cg,
+    candidates.map((row) => row.node),
+    readSource
+  );
+
   // ---- the cheap, per-row rules -------------------------------------------
   const surviving: Array<{ node: Node; generated: boolean }> = [];
   for (const row of candidates) {
@@ -509,11 +545,22 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
       excluded.generated += 1;
       continue;
     }
-    if (!includeExported && (node.isExported || isHeaderFile(node.filePath))) {
+    if (node.language === 'vba') {
+      const reason = vbaReasons.get(node.id);
+      if (reason === 'tests') {
+        if (!includeTests) {
+          excluded.tests += 1;
+          continue;
+        }
+      } else if (reason) {
+        vbaExcluded[reason] += 1;
+        continue;
+      }
+    } else if (!includeExported && (node.isExported || isHeaderFile(node.filePath))) {
       excluded.exported += 1;
       continue;
     }
-    if (!includeExported && !languagesWithExports.has(node.language)) {
+    if (node.language !== 'vba' && !includeExported && !languagesWithExports.has(node.language)) {
       excluded.exportsUnknown += 1;
       continue;
     }
@@ -546,7 +593,14 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
   // have answered.
   const decorated = carriesDecorator(cg, surviving.map((row) => row.node));
   const containers = containersOf(cg, surviving.map((row) => row.node));
-  const overriding = overrideCandidates(cg, surviving.map((row) => row.node), containers);
+  // VBA's `Implements` rule is its own (`./vba-dead-code.ts`): the interface
+  // stub VBA leaves has no members, which this rule reads as an opaque
+  // ancestor and would drop every member of an implementing class for.
+  const overriding = overrideCandidates(
+    cg,
+    surviving.map((row) => row.node).filter((node) => node.language !== 'vba'),
+    containers
+  );
   // One batched count for every file still in play. A file nothing reaches is
   // an island: its symbols' zero fan-in describes the file, not the symbol.
   const unreachableFiles = filesNothingReaches(cg, surviving.map((row) => row.node.filePath));
@@ -613,6 +667,14 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
       }
       return sources.get(file) ?? null;
     };
+    const preparedVba = new Map<string, VbaMentionText | null>();
+    const readVba = (file: string): VbaMentionText | null => {
+      if (!preparedVba.has(file)) {
+        const source = read(file);
+        preparedVba.set(file, source === null ? null : prepareVbaMentionText(source, file));
+      }
+      return preparedVba.get(file) ?? null;
+    };
     // The set to search is the declaring file plus everything the index says
     // reaches into it — the same set a call could have come from. Computed once
     // per file, not once per candidate.
@@ -621,17 +683,47 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
       const file = row.node.filePath;
       if (!scopes.has(file)) scopes.set(file, [file, ...cg.getFileDependents(file)]);
     }
+    // VBA modules share one namespace, so a VBA row is checked against every
+    // VBA file (see `./vba-dead-code.ts`). Asked once, and only when needed.
+    const vbaFiles = kept.some((row) => row.node.language === 'vba')
+      ? cg.getFiles().filter((record) => record.language === 'vba').map((record) => record.path)
+      : [];
 
     for (const row of kept) {
       const scope = scopes.get(row.node.filePath) ?? [row.node.filePath];
-      let own: string | null = null;
+      let own: string | VbaMentionText | null = null;
       let mentions = 0;
-      for (const file of scope) {
-        const source = read(file);
-        if (file === row.node.filePath) own = source;
-        if (source === null) continue;
-        mentions += mentionCount(source, row.node.name, 2 - mentions);
-        if (mentions >= 2) break;
+      if (row.node.language === 'vba') {
+        // VBA: case-insensitive, comments are not uses, and the procedure's
+        // own body is skipped — a Function returns by assigning its own name
+        // and its error handler names it. So the declaration is not counted
+        // either, and one mention anywhere else is a use.
+        const name = row.node.name.toLowerCase();
+        const body = { startLine: row.node.startLine, endLine: row.node.endLine };
+        own = readVba(row.node.filePath);
+        let blind = false;
+        for (const file of new Set([row.node.filePath, ...scope, ...vbaFiles])) {
+          const prepared = readVba(file);
+          if (prepared === null) {
+            blind = true;
+            continue;
+          }
+          const isOwn = file === row.node.filePath;
+          mentions += vbaMentionCount(prepared, name, isOwn ? body : null, mentionCount, 1 - mentions);
+          if (mentions >= 1) break;
+        }
+        // Normalised to the shared threshold below. A VBA file we could not
+        // read may hold the call: the row is dropped as unreadable.
+        if (mentions >= 1) mentions = 2;
+        else if (blind) own = null;
+      } else {
+        for (const file of scope) {
+          const source = read(file);
+          if (file === row.node.filePath) own = source;
+          if (source === null) continue;
+          mentions += mentionCount(source, row.node.name, 2 - mentions);
+          if (mentions >= 2) break;
+        }
       }
       // Its OWN file has to be readable: the declaration itself is one of the
       // two mentions, so an unreadable declaring file makes the count meaningless.
@@ -680,12 +772,15 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
   // Biggest first: the list is read to decide what to delete, and a 200-line
   // unreachable class is a different finding from a three-line helper. File and
   // line break the tie so the order is stable across runs.
-  const ranked = [...entries.values()].sort(
-    (a, b) =>
-      b.lines - a.lines ||
-      a.node.filePath.localeCompare(b.node.filePath) ||
-      a.node.startLine - b.node.startLine
-  );
+  const byRank = (a: DeadCodeEntry, b: DeadCodeEntry): number =>
+    b.lines - a.lines ||
+    a.node.filePath.localeCompare(b.node.filePath) ||
+    a.node.startLine - b.node.startLine;
+  const all = [...entries.values()].sort(byRank);
+  // A VBA `Public` procedure in a standard module is reachable from outside
+  // the project, so it is reported apart rather than claimed dead.
+  const ranked = all.filter((entry) => !isVbaPublicStandardProcedure(entry.node));
+  const publicRanked = all.filter((entry) => isVbaPublicStandardProcedure(entry.node));
 
   return {
     entries: ranked.slice(0, limit),
@@ -696,6 +791,11 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
     includeExported,
     bounded,
     corroborated: readSource !== null,
+    vba: {
+      excluded: vbaExcluded,
+      publicEntries: publicRanked.slice(0, limit),
+      publicTotal: publicRanked.length,
+    },
   };
 }
 

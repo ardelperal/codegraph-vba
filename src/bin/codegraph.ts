@@ -3264,6 +3264,117 @@ program
     }
   });
 
+/** The sentence under the dead code list, one phrase per exclusion that fired. */
+const DEAD_CODE_EXCLUSION_PHRASES: Record<string, string> = {
+  tests: 'in test code',
+  generated: 'in generated files',
+  exported: 'exported',
+  exportsUnknown: 'in languages with no export marker',
+  declarations: 'abstract or declared on an interface',
+  decorated: 'decorated',
+  overriding: 'overriding an ancestor',
+  hooks: 'framework hooks',
+  implicit: 'called by the language itself',
+  vendored: 'vendored',
+  testScope: 'inside a test module',
+  markup: 'in component files',
+  unreachableFile: 'in files nothing reaches',
+  unresolvedName: 'sharing an unresolved name',
+  ambiguousName: 'sharing a name with a referenced symbol',
+  mentioned: 'written more than once in a file that can reach them',
+  unreadable: 'in unreadable files',
+  nested: 'folded into a dead container',
+  nonProcedure: 'VBA structure nodes, not procedures',
+  eventHandlers: 'event procedures',
+  expressionCalled: 'called from a form or report expression',
+  implementsMembers: 'Implements members',
+};
+
+/**
+ * codegraph dead-code [path]
+ *
+ * Symbols nothing in the index reaches, after every exclusion
+ * (`src/graph/dead-code.ts`, with the VBA / Access layer of issue #344). A
+ * VBA `Public` procedure in a standard module is listed apart, as "public,
+ * possibly external". Read-only; always exits 0 when the report ran.
+ */
+program
+  .command('dead-code [path]')
+  .description('List symbols nothing in the index reaches, minus event procedures, expression/SQL-called functions, Implements members and test code; VBA public standard-module procedures are listed apart as "public, possibly external"')
+  .option('-p, --path <path>', 'Project path')
+  .option('-l, --limit <number>', 'Rows per list', '200')
+  .option('-j, --json', 'Output as JSON')
+  .action(async (pathArg: string | undefined, options: { path?: string; limit?: string; json?: boolean }) => {
+    const projectPath = resolveProjectPath(options.path ?? pathArg);
+
+    try {
+      if (!isInitialized(projectPath)) {
+        error(`CodeGraph not initialized in ${projectPath}`);
+        process.exit(1);
+      }
+
+      const cg = await openIndexToRead(projectPath);
+      try {
+        const { buildDeadCodeReport } = await import('../graph/dead-code');
+        const limit = Math.max(1, parseInt(options.limit || '200', 10) || 200);
+        const report = buildDeadCodeReport(cg, { limit });
+        const row = (entry: (typeof report.entries)[number]) => ({
+          name: entry.node.name,
+          qualifiedName: entry.node.qualifiedName,
+          kind: entry.node.kind,
+          filePath: entry.node.filePath,
+          line: entry.node.startLine,
+          lines: entry.lines,
+          members: entry.members.map((member) => member.qualifiedName),
+        });
+        if (options.json) {
+          console.log(JSON.stringify({
+            total: report.total,
+            candidates: report.candidates,
+            kinds: report.kinds,
+            bounded: report.bounded,
+            corroborated: report.corroborated,
+            entries: report.entries.map(row),
+            publicPossiblyExternal: {
+              total: report.vba.publicTotal,
+              entries: report.vba.publicEntries.map(row),
+            },
+            excluded: report.excluded,
+            vbaExcluded: report.vba.excluded,
+          }, null, 2));
+          return;
+        }
+
+        const print = (entries: typeof report.entries, total: number): void => {
+          for (const entry of entries) {
+            console.log(`  ${entry.node.filePath}:${entry.node.startLine}  ${entry.node.qualifiedName} ${chalk.dim(`(${entry.node.kind}, ${entry.lines} line${entry.lines === 1 ? '' : 's'})`)}`);
+          }
+          if (total > entries.length) console.log(chalk.dim(`  ... and ${total - entries.length} more (--limit or --json)`));
+        };
+        console.log(chalk.bold(`\nDead code: ${report.total} symbol${report.total === 1 ? '' : 's'} (from ${report.candidates} unreferenced)\n`));
+        print(report.entries, report.total);
+        if (report.vba.publicTotal > 0) {
+          console.log(chalk.bold(`\nPublic, possibly external: ${report.vba.publicTotal}`));
+          console.log(chalk.dim('  Public procedures in standard modules: a macro, another database or Application.Run may call them.\n'));
+          print(report.vba.publicEntries, report.vba.publicTotal);
+        }
+        const counts = { ...report.excluded, ...report.vba.excluded } as Record<string, number>;
+        const phrases = Object.entries(counts)
+          .filter(([, count]) => count > 0)
+          .sort((a, b) => b[1] - a[1])
+          .map(([reason, count]) => `${count} ${DEAD_CODE_EXCLUSION_PHRASES[reason] ?? reason}`);
+        if (phrases.length > 0) console.log(chalk.dim(`\nNot listed: ${phrases.join(', ')}.`));
+        if (!report.corroborated) console.log(chalk.dim('Rows were not checked against source text.'));
+        console.log();
+      } finally {
+        cg.destroy();
+      }
+    } catch (err) {
+      error(`dead-code failed: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  });
+
 /**
  * codegraph install
  */

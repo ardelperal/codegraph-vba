@@ -1,0 +1,31 @@
+Version =21
+VersionRequired =20
+Checksum =-123456789
+Begin Form
+    Caption ="Orphan"
+    Width =7000
+    Height =4000
+    Begin CommandButton
+        Name ="cmdRun"
+        Caption ="Run"
+        OnClick ="[Event Procedure]"
+        Left =500
+        Top =500
+        Width =1500
+        Height =400
+    End
+End
+CodeBehindForm
+Attribute VB_GlobalNameSpace = False
+Attribute VB_Creatable = True
+Attribute VB_PredeclaredId = True
+Attribute VB_Exposed = False
+Attribute VB_Name = "Form_Orphan"
+Option Compare Database
+Option Explicit
+
+' This form was exported without its Form_Orphan.cls: the code below is the
+' only copy of the module, so it is read as mention text.
+Private Sub cmdRun_Click()
+    OrphanTarget
+End Sub

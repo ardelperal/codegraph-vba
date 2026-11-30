@@ -750,6 +750,7 @@ codegraph-vba impact <symbol>         # Analyze what code is affected by changin
 codegraph-vba implementations <symbol> # List the types that implement or extend a type (--depth, --json)
 codegraph-vba affected [files...]     # Find test files affected by changes (see below)
 codegraph-vba cycles [path]           # List circular imports between files (--json); exits 1 when there are any
+codegraph-vba dead-code [path]        # List code nothing reaches, VBA-aware (-p, --limit, --json; see below)
 codegraph-vba daemon                  # Manage background daemons — pick one to stop (alias: daemons)
 codegraph-vba daemon stop --path <root> # Release one project's daemon and index locks (non-interactive)
 codegraph-vba telemetry [on|off]      # Show or change anonymous usage telemetry
@@ -788,6 +789,28 @@ AFFECTED=$(git diff --name-only HEAD | codegraph-vba affected --stdin --quiet)
 if [ -n "$AFFECTED" ]; then
   npx vitest run $AFFECTED
 fi
+```
+
+### `codegraph-vba dead-code`
+
+Lists the symbols nothing in the index reaches, after every reason to doubt the claim: test code, generated and vendored files, decorated or overriding members, names the resolver failed to follow or that another symbol shares, and names written a second time in a file that can reach them (comments included). Read-only; it exits 0.
+
+On VBA / Access it also leaves out what Access runs without a call in the source:
+
+- event procedures: wired to a form, report or control, or named `<Control>_<Event>`, `Form_<Event>` or `Report_<Event>` in a form or report module, plus `Class_Initialize`, `Class_Terminate` and `WithEvents` handlers;
+- functions a form or report expression or SQL calls (`OnClick ="=F()"`, `ControlSource`, `RecordSource`, `RowSource`);
+- `Implements` members (`<Interface>_<Member>`) and the interface class's own members;
+- Dysflow test-harness modules (`Test_*.bas`, `TestHelper.bas`), counted as test code;
+- modules, classes, labels, parameters and every other non-procedure node.
+
+On VBA the "written a second time" check reads every VBA file and ignores case, comments (including a comment continued with ` _` and a `: Rem` remark) and the procedure's own body, where a Function assigns its return value through its own name; a string such as `Application.Run "Name"` still counts as a use. The code a `.form.txt` / `.report.txt` carries after `CodeBehindForm` is read only when the form has no `.cls` of its own. If a VBA file cannot be read, the procedures declared in it are left out (counted as unreadable), every other row stays listed, and the report prints a `Warning:` line naming the file and the reason (`unreadableVbaFiles` in `--json`), because a call in that file would not be seen.
+
+A `Public` procedure in a standard `.bas` module that nothing calls is listed apart, under **Public, possibly external**: a macro, another database or `Application.Run` may call it. That includes a procedure with no access modifier, which VBA makes Public. The last line counts every exclusion. `--limit` takes a whole number of 1 or more (default 200) and applies to each list; anything else exits 1.
+
+```bash
+codegraph-vba dead-code                 # Current project
+codegraph-vba dead-code -p ../front     # Another project
+codegraph-vba dead-code --json          # entries, publicPossiblyExternal, excluded, vbaExcluded, unreadableVbaFiles
 ```
 
 ---

@@ -89,6 +89,7 @@ import { nodesNamed } from './nodes-around';
 const NODE_BUILTINS = new Set(builtinModules);
 
 import { isRuntimeObject, classifyVbaReferenceAsRuntime } from './vba-runtime-objects';
+import { VbaReceiverTyper, isVbaTypedReceiverStub } from './vba-receivers';
 import { normalizeAccessObjectName } from './vba-access-object-name';
 import { generateNodeId } from '../extraction/tree-sitter-helpers';
 import { isExactVbaFilesystemStatementReference } from '../extraction/vba/filesystem-statements';
@@ -175,6 +176,8 @@ function isVbaMemberAccessStub(stub: Node): boolean {
 interface StubResolution {
   decision: RepointDecision;
   target?: Node;
+  /** Issue #345: the receiver type the resolver deduced (global, factory or chain). */
+  resolvedReceiverType?: string;
 }
 
 /** The node reads the VBA call-stub target lookup needs; the stub pass and the resolver context both provide them. */
@@ -5108,9 +5111,11 @@ export class ReferenceResolver {
     const parked = new Set<string>();
     const declaredClasses = new Map<string, boolean>();
     let repointedCount = 0;
+    // Issue #345: one memo of project-wide receiver types per pass.
+    const typer = new VbaReceiverTyper(this.queries);
 
     for (const stub of stubs) {
-      const resolution = this.resolveVbaCallStubTarget(stub, stubIds);
+      const resolution = this.resolveVbaCallStubTarget(stub, stubIds, typer);
       const incoming = this.queries.getIncomingEdges(stub.id, ['calls']);
 
       if (resolution.decision !== 'reponted-to-real' || !resolution.target) {
@@ -5161,7 +5166,14 @@ export class ReferenceResolver {
         // F5: clear the stub flag but KEEP synthesizedBy/receiverType/member
         // — the edge is still a heuristic VBA-name-resolution edge, just no
         // longer a dead end. #110: record the repoint decision too.
-        const meta = { ...(edge.metadata ?? {}), stub: false, repointDecision: 'reponted-to-real' };
+        const meta = {
+          ...(edge.metadata ?? {}),
+          stub: false,
+          repointDecision: 'reponted-to-real',
+          ...(resolution.resolvedReceiverType
+            ? { resolvedReceiverType: resolution.resolvedReceiverType }
+            : {}),
+        };
         this.queries.repointEdgeTarget(edge.id, target.id, JSON.stringify(meta));
         repointedCount++;
       }
@@ -5455,7 +5467,77 @@ export class ReferenceResolver {
    * strategy (exact qualifiedName match, then `.bas` module-scoped
    * fallback; each without case when the exact form finds nothing, #346).
    */
-  private resolveVbaCallStubTarget(stub: Node, stubIds: Set<string>): StubResolution {
+  private resolveVbaCallStubTarget(
+    stub: Node,
+    stubIds: Set<string>,
+    typer: VbaReceiverTyper,
+  ): StubResolution {
+    if (isVbaTypedReceiverStub(stub)) return this.resolveVbaTypedReceiverStub(stub, stubIds, typer);
+    const byName = this.resolveVbaCallStubTargetByName(stub, stubIds);
+    // Issue #345: a call on a receiver its file never declares may be a
+    // Public variable of a standard module. Only a genuine miss by name is
+    // retried, so every stub the name lookup resolved or found ambiguous
+    // keeps its decision.
+    if (byName.decision !== 'declined-not-found' || stub.metadata?.undeclaredReceiver !== true) {
+      return byName;
+    }
+    const dot = stub.qualifiedName.indexOf('.');
+    if (dot <= 0) return byName;
+    const type = typer.typeOfGlobal(stub.qualifiedName.slice(0, dot));
+    if (!type) return byName;
+    const typed = this.resolveVbaMemberOfType(stub, stubIds, type, stub.qualifiedName.slice(dot + 1));
+    return typed.decision === 'reponted-to-real' ? typed : byName;
+  }
+
+  /**
+   * Issue #345: a stub whose receiver the extractor could not type alone — a
+   * global or factory head, or a chain. Its receiver is typed through the
+   * graph (`VbaReceiverTyper`), then the member is looked up on that type
+   * only. An untypeable receiver is a genuine miss (`declined-not-found`),
+   * which deletes a member-access stub exactly as an unknown member does.
+   */
+  private resolveVbaTypedReceiverStub(
+    stub: Node,
+    stubIds: Set<string>,
+    typer: VbaReceiverTyper,
+  ): StubResolution {
+    const parts = stub.qualifiedName.split('.');
+    const member = parts.pop() ?? '';
+    const chain = Array.isArray(stub.metadata?.receiverChain) ? stub.metadata.receiverChain : [];
+    const head = parts.slice(0, Math.max(1, parts.length - chain.length)).join('.');
+    const type = member && head ? typer.receiverTypeOf(stub, head) : null;
+    if (!type) return { decision: 'declined-not-found' };
+    return this.resolveVbaMemberOfType(stub, stubIds, type, member);
+  }
+
+  /**
+   * Issue #345: the one real member `type.member` the stub's access accepts.
+   * Uses the shared VBA lookup, so the type matches its class without case
+   * (#346): `As EXPEDIENTE` reaches class `Expediente`.
+   */
+  private resolveVbaMemberOfType(
+    stub: Node,
+    stubIds: Set<string>,
+    type: string,
+    member: string,
+  ): StubResolution {
+    const resolution = resolveVbaQualifiedTarget(
+      {
+        byQualifiedName: (qn) => this.queries.getNodesByQualifiedNameExact(qn),
+        byName: (name) => this.queries.getNodesByName(name),
+        byLowerName: (name) => this.queries.getNodesByLowerName(name),
+      },
+      `${type}.${member}`,
+      isVbaMemberAccessStub(stub) ? stub.metadata?.access : undefined,
+      (n) => n.id === stub.id || stubIds.has(n.id) || n.metadata?.stub === true,
+    );
+    if (resolution.decision === 'reponted-to-real' && resolution.target) {
+      return { ...resolution, resolvedReceiverType: type };
+    }
+    return resolution;
+  }
+
+  private resolveVbaCallStubTargetByName(stub: Node, stubIds: Set<string>): StubResolution {
     return resolveVbaQualifiedTarget(
       {
         byQualifiedName: (qn) => this.queries.getNodesByQualifiedNameExact(qn),

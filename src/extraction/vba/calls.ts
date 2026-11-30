@@ -221,7 +221,11 @@ export function scanCallSites(
         });
         continue;
       }
-      const receiverType = ctx.resolveReceiverType(receiver);
+      const typedByProc = undeclaredReceiverKind(ctx, from, receiver);
+      const receiverType =
+        typedByProc && typeof typedByProc === 'object'
+          ? typedByProc.type
+          : ctx.resolveReceiverType(receiver);
       // Issue #245: a call whose RESOLVED receiver type is a VBA/Access
       // runtime object (`Dim c As New Collection` → `Collection.Add`,
       // `VBA.DoEvents`, `fso.FileExists`) can never name user code. The
@@ -260,8 +264,9 @@ export function scanCallSites(
           endColumn: col + qualified.length,
           visibility: 'public',
           // #12a: tag the stub so the post-extraction resolver (#12b)
-          // can find and repoint it.
-          metadata: { stub: true },
+          // can find and repoint it. Issue #345: a receiver this file never
+          // declares may be a Public variable of a standard module.
+          metadata: { stub: true, ...(typedByProc === 'global' ? { undeclaredReceiver: true } : {}) },
           updatedAt: Date.now(),
         });
       }
@@ -480,8 +485,12 @@ export function emitQualifiedStatementCallEdge(
 ): void {
   // Eligibility is checked before this call. Project-class local receivers
   // resolve to their class name; undeclared receivers stay as raw module-name
-  // candidates.
-  const receiverType = ctx.resolveReceiverType(receiver);
+  // candidates (issue #345: or a same-file typed getter's return type).
+  const typedByProc = undeclaredReceiverKind(ctx, caller, receiver);
+  const receiverType =
+    typedByProc && typeof typedByProc === 'object'
+      ? typedByProc.type
+      : ctx.resolveReceiverType(receiver);
   // Issue #245 — same runtime-object node gate as the paren-form path in
   // `scanCallSites`. Statement-form `Call VBA.DoEvents` / `col.Add x` must
   // not synthesize a stub node either. No `UnresolvedReference` was emitted
@@ -507,7 +516,7 @@ export function emitQualifiedStatementCallEdge(
       startColumn: 0,
       endColumn: qualified.length,
       visibility: 'public',
-      metadata: { stub: true },
+      metadata: { stub: true, ...(typedByProc === 'global' ? { undeclaredReceiver: true } : {}) },
       updatedAt: Date.now(),
     });
   }
@@ -650,54 +659,265 @@ function findSameFileAccessor(
 }
 
 /**
+ * Issue #345: one segment of a member chain. `args` is true when the segment
+ * is followed by an argument list (`a.Items(1).X`): it can only be a hop
+ * through a getter or function that takes parameters.
+ */
+interface ChainSegment {
+  name: string;
+  args: boolean;
+}
+
+/**
+ * Issue #345: what a receiver expression is typed by, as far as this file
+ * can tell.
+ *
+ *  - `type`    — a project-class type known here (a typed local, parameter,
+ *                field, `Me.Field`, a same-file getter's return type);
+ *  - `global`  — a name this file does not declare: the resolver types it
+ *                when exactly one standard module declares a `Public`
+ *                variable of that name with a project-class type;
+ *  - `factory` — an `Object` / `Variant` local last `Set` from a factory
+ *                this file does not define: the resolver types it by the
+ *                factory's declared return type.
+ *
+ * `hops` are the chain segments between the head and the accessed member;
+ * the resolver walks them through each type's getters and public fields.
+ */
+interface ReceiverHead {
+  kind: 'type' | 'global' | 'factory';
+  /** The type (`type`), the variable (`global`) or the factory name (`factory`). */
+  name: string;
+  /** The standard module a `factory` was qualified with (`Module.Factory`). */
+  module?: string;
+  hops: ChainSegment[];
+}
+
+const CHAIN_SEGMENT_RE = /\[([^\]]+)\]|(\p{L}[\p{L}\p{N}_]*)/uy;
+
+/** Index of the `)` closing the `(` at `open`, or -1. */
+function closingParen(text: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Issue #345: the chain segments written right after `pos` in `stmt`
+ * (`.Hijo.IDCalc`, `(1).X`). Sets `prev.args` when an argument list follows
+ * the segment before. Each returned entry carries the offset its name ends at.
+ */
+function readChainContinuation(
+  stmt: string,
+  pos: number,
+  prev: ChainSegment,
+): Array<ChainSegment & { end: number }> {
+  const out: Array<ChainSegment & { end: number }> = [];
+  let last: ChainSegment = prev;
+  for (;;) {
+    if (stmt[pos] === '(') {
+      const close = closingParen(stmt, pos);
+      if (close < 0) break;
+      last.args = true;
+      pos = close + 1;
+    }
+    if (stmt[pos] !== '.') break;
+    CHAIN_SEGMENT_RE.lastIndex = pos + 1;
+    const m = CHAIN_SEGMENT_RE.exec(stmt);
+    if (!m) break;
+    const seg = { name: m[1] ?? m[2] ?? '', args: false, end: pos + 1 + m[0].length };
+    if (!seg.name) break;
+    out.push(seg);
+    last = seg;
+    pos = seg.end;
+  }
+  return out;
+}
+
+/** Issue #345: split a `With` chain subject (`a.Hijo`, `Me.[X Y]`) into segments. */
+function splitChainText(text: string): ChainSegment[] {
+  const out: ChainSegment[] = [];
+  const re = /\[([^\]]+)\]|(\p{L}[\p{L}\p{N}_]*)/gu;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) out.push({ name: m[1] ?? m[2] ?? '', args: false });
+  return out;
+}
+
+/**
+ * Issue #345: classify a bare receiver name this file does not type as a
+ * local: `'global'` when it may be a Public variable of another module, a
+ * `{ type }` when it is a same-file getter with a project-class return type,
+ * or `null` when it is declared here, shadowed by a parameter or body `Dim`,
+ * a runtime object, a keyword or any other same-file procedure.
+ */
+export function undeclaredReceiverKind(
+  ctx: VbaExtractorContext,
+  from: ProcInfo,
+  receiver: string,
+): 'global' | { type: string } | null {
+  const name = receiver.replace(/^\[|\]$/g, '');
+  if (!name || /^me$/i.test(name)) return null;
+  if (ctx.lookupLocalVarType(name)) return null;
+  if (ctx.isProcLocalName(String(from.startLine), name)) return null;
+  if (
+    isRuntimeObject(name) ||
+    RUNTIME_RECEIVER_BLACKLIST.has(name) ||
+    CALL_KEYWORD_BLACKLIST.has(name)
+  ) {
+    return null;
+  }
+  if (ctx.hasSameFileProc(name)) {
+    const type = ctx.sameFileReturnType(name);
+    return type ? { type } : null;
+  }
+  return ctx.optionExplicit ? 'global' : null;
+}
+
+/**
+ * Issue #345: type the receiver expression `segs` (the chain written before
+ * the accessed member). Returns null when nothing types it (fail closed).
+ */
+function resolveReceiverHead(
+  ctx: VbaExtractorContext,
+  from: ProcInfo,
+  segs: ChainSegment[],
+): ReceiverHead | null {
+  const head = segs[0];
+  if (!head || head.args) return null;
+  const rest = segs.slice(1);
+  if (/^me$/i.test(head.name)) {
+    if (!/\.(?:cls|frm)$/i.test(ctx.filePath)) return null;
+    const first = rest[0];
+    if (!first) return null;
+    const field = first.args ? undefined : ctx.lookupModuleVarType(first.name);
+    if (field) return { kind: 'type', name: field.outer, hops: rest.slice(1) };
+    const ret = ctx.sameFileReturnType(first.name);
+    return ret ? { kind: 'type', name: ret, hops: rest.slice(1) } : null;
+  }
+  if (ctx.isLocalProjectClassVar(head.name)) {
+    return { kind: 'type', name: ctx.resolveReceiverType(head.name), hops: rest };
+  }
+  const declared = ctx.lookupLocalVarType(head.name);
+  if (declared) {
+    const outer = declared.outer.toLowerCase();
+    if (declared.qualified || declared.isArray || (outer !== 'object' && outer !== 'variant')) {
+      return null;
+    }
+    const binding = ctx.lookupFactoryBinding(String(from.startLine), head.name);
+    if (!binding) return null;
+    return {
+      kind: 'factory',
+      name: binding.factory,
+      ...(binding.module ? { module: binding.module } : {}),
+      hops: rest,
+    };
+  }
+  const kind = undeclaredReceiverKind(ctx, from, head.name);
+  if (kind === null) return null;
+  if (kind === 'global') {
+    return { kind: 'global', name: head.name.replace(/^\[|\]$/g, ''), hops: rest };
+  }
+  return { kind: 'type', name: kind.type, hops: rest };
+}
+
+/**
+ * Issue #334: link a member of THIS file's own class/form straight to its
+ * same-file accessor (`Me.Prop`; issue #345: also a receiver-less getter
+ * used as a chain head, `Hijo.IDCalc`).
+ */
+function emitSameFileAccessorEdge(
+  ctx: VbaExtractorContext,
+  from: ProcInfo,
+  member: string,
+  access: MemberAccessKind,
+  lineNum: number,
+  col: number,
+  receiverType: string,
+): void {
+  const proc = findSameFileAccessor(ctx, member, access);
+  if (!proc) return;
+  const sourceId = ctx.findOrCreateFunctionNodeId(from);
+  const targetId = ctx.findOrCreateFunctionNodeId(proc);
+  if (sourceId === targetId) return;
+  const dedupeKey = callDedupeKey(from.name, proc.qualifiedName, lineNum, access);
+  if (ctx.callDedupe.has(dedupeKey)) return;
+  ctx.callDedupe.add(dedupeKey);
+  ctx.edges.push({
+    source: sourceId,
+    target: targetId,
+    kind: 'calls',
+    provenance: 'heuristic',
+    metadata: {
+      synthesizedBy: 'vba-member-access',
+      receiverType,
+      member: proc.name,
+      access,
+    },
+    line: lineNum,
+    column: col,
+  });
+}
+
+/**
  * Issue #334: emit one member-access edge. Typed project-class receivers get
  * a per-access stub `${type}.${member}` that the post-extraction resolver
  * narrows by accessor (and removes when nothing matches). `Me` in a class or
  * form module links straight to the same-file accessor.
+ *
+ * Issue #345: `receiver` is the whole chain written before `member`. A
+ * receiver that is not a plain typed local is typed by `resolveReceiverHead`;
+ * the stub then carries the head and the hops (`receiverHead`,
+ * `receiverModule`, `receiverChain`) for the resolver to walk. A plain typed
+ * local keeps the #334 stub exactly.
  */
 function emitMemberAccess(
   ctx: VbaExtractorContext,
   from: ProcInfo,
-  receiver: string,
+  receiver: ChainSegment[],
   member: string,
   access: MemberAccessKind,
   lineNum: number,
   col: number,
 ): void {
-  if (/^me$/i.test(receiver)) {
+  const only = receiver.length === 1 ? receiver[0]! : undefined;
+  if (only && /^me$/i.test(only.name)) {
     if (!/\.(?:cls|frm)$/i.test(ctx.filePath)) return;
-    const proc = findSameFileAccessor(ctx, member, access);
-    if (!proc) return;
-    const sourceId = ctx.findOrCreateFunctionNodeId(from);
-    const targetId = ctx.findOrCreateFunctionNodeId(proc);
-    if (sourceId === targetId) return;
-    const dedupeKey = callDedupeKey(from.name, proc.qualifiedName, lineNum, access);
-    if (ctx.callDedupe.has(dedupeKey)) return;
-    ctx.callDedupe.add(dedupeKey);
-    ctx.edges.push({
-      source: sourceId,
-      target: targetId,
-      kind: 'calls',
-      provenance: 'heuristic',
-      metadata: {
-        synthesizedBy: 'vba-member-access',
-        receiverType: ctx.classNamePrefix ?? ctx.moduleName ?? receiver,
-        member: proc.name,
-        access,
-      },
-      line: lineNum,
-      column: col,
-    });
+    emitSameFileAccessorEdge(
+      ctx, from, member, access, lineNum, col,
+      ctx.classNamePrefix ?? ctx.moduleName ?? only.name,
+    );
     return;
   }
 
-  if (!ctx.isLocalProjectClassVar(receiver)) return;
-  const receiverType = ctx.resolveReceiverType(receiver);
-  if (isRuntimeObject(receiverType)) return;
-  const qualified = `${receiverType}.${member}`;
+  const head: ReceiverHead | null =
+    only && !only.args && ctx.isLocalProjectClassVar(only.name)
+      ? { kind: 'type', name: ctx.resolveReceiverType(only.name), hops: [] }
+      : resolveReceiverHead(ctx, from, receiver);
+  if (!head) return;
+  if (head.kind === 'type' && isRuntimeObject(head.name)) return;
+  // Same member blacklist as the call scans (`rs.Fields(...)`).
+  if (head.kind !== 'type' && RUNTIME_RECEIVER_BLACKLIST.has(member)) return;
+  const hops = head.hops.map((h) => (h.args ? `${h.name}()` : h.name));
+  const receiverType = head.name;
+  const qualified = [receiverType, ...hops, member].join('.');
   const dedupeKey = callDedupeKey(from.name, qualified, lineNum, access);
   if (ctx.callDedupe.has(dedupeKey)) return;
   ctx.callDedupe.add(dedupeKey);
+
+  // Issue #345: what the resolver needs beyond `${type}.${member}`. Empty for
+  // a typed receiver with no hops, so that stub is the #334 stub unchanged.
+  const typing: Record<string, unknown> = {
+    ...(head.kind !== 'type' ? { receiverHead: head.kind } : {}),
+    ...(head.module ? { receiverModule: head.module } : {}),
+    ...(hops.length > 0 ? { receiverChain: hops } : {}),
+  };
 
   const synthId = generateNodeId(ctx.filePath, 'function', `${qualified}#${access}`, lineNum);
   if (!ctx.synthFunctionNodeIds.has(synthId)) {
@@ -714,7 +934,7 @@ function emitMemberAccess(
       startColumn: col,
       endColumn: col + qualified.length,
       visibility: 'public',
-      metadata: { stub: true, access },
+      metadata: { stub: true, access, ...typing },
       updatedAt: Date.now(),
     });
   }
@@ -729,10 +949,35 @@ function emitMemberAccess(
       receiverType,
       member,
       access,
+      ...typing,
     },
     line: lineNum,
     column: col,
   });
+}
+
+/**
+ * Issue #345: the members after the first one in a chain. `prefix` is the
+ * chain already emitted (receiver plus first member); each `rest` segment is
+ * accessed on everything before it. Only the last segment can be a write.
+ */
+function emitChainMembers(
+  ctx: VbaExtractorContext,
+  from: ProcInfo,
+  stmt: string,
+  chainStart: number,
+  prefix: ChainSegment[],
+  rest: Array<ChainSegment & { end: number }>,
+  lineNum: number,
+  col: number,
+): void {
+  const receiver = [...prefix];
+  for (const seg of rest) {
+    if (CALL_KEYWORD_BLACKLIST.has(seg.name)) return;
+    const access = classifyMemberAccess(stmt, chainStart, seg.end);
+    emitMemberAccess(ctx, from, receiver.slice(), seg.name, access, lineNum, col);
+    receiver.push({ name: seg.name, args: seg.args });
+  }
 }
 
 /**
@@ -741,10 +986,15 @@ function emitMemberAccess(
  * Runs AFTER the statement/qualified/`With` call detectors so their
  * `callDedupe` keys suppress a second edge for a call they already emitted.
  * `clause` is string-masked and comment-free. `withReceiver` is the active
- * `With` subject for receiver-less `.Member` (empty/undefined: none).
+ * `With` subject for receiver-less `.Member` (empty/undefined: none); since
+ * issue #345 it may be a chain (`a.Hijo`, `Me.Prop`).
  * `baseColumn` is where `clause` starts on its line: edge columns are
  * `baseColumn` plus the offset inside `clause`, never the offset inside a
  * `:`-split sub-statement.
+ *
+ * Issue #345: every later segment of a chain is a member access too, on the
+ * chain before it (`a.Hijo.IDCalc` reads `Hijo` on `a` and `IDCalc` on
+ * `a.Hijo`); `emitMemberAccess` types that receiver or drops it.
  */
 export function scanMemberAccess(
   ctx: VbaExtractorContext,
@@ -754,6 +1004,7 @@ export function scanMemberAccess(
   withReceiver: string | undefined,
   baseColumn = 0,
 ): void {
+  const withChain = withReceiver ? splitChainText(withReceiver) : [];
   // `:=` is a named argument, every other `:` separates statements.
   let stmtOffset = 0;
   for (const stmt of clause.split(/:(?!=)/)) {
@@ -767,16 +1018,36 @@ export function scanMemberAccess(
       const member = m[3] ?? m[4] ?? '';
       if (!receiver || !member) continue;
       if (CALL_KEYWORD_BLACKLIST.has(member)) continue;
-      const access = classifyMemberAccess(stmt, m.index, m.index + m[0].length);
-      emitMemberAccess(ctx, from, receiver, member, access, lineNum, stmtColumn + m.index);
+      const end = m.index + m[0].length;
+      const access = classifyMemberAccess(stmt, m.index, end);
+      const col = stmtColumn + m.index;
+      const head: ChainSegment = { name: receiver, args: false };
+      const first: ChainSegment = { name: member, args: false };
+      const rest = readChainContinuation(stmt, end, first);
+      emitMemberAccess(ctx, from, [head], member, access, lineNum, col);
+      // Issue #345: a receiver-less same-file getter used as a chain head
+      // (`Hijo.IDCalc`) is itself read.
+      const selfTyped = undeclaredReceiverKind(ctx, from, receiver);
+      if (selfTyped && typeof selfTyped === 'object') {
+        emitSameFileAccessorEdge(
+          ctx, from, receiver, 'get', lineNum, col,
+          ctx.classNamePrefix ?? ctx.moduleName ?? receiver,
+        );
+      }
+      emitChainMembers(ctx, from, stmt, m.index, [head, first], rest, lineNum, col);
     }
-    if (!withReceiver) continue;
+    if (withChain.length === 0) continue;
     WITH_MEMBER_ACCESS_RE.lastIndex = 0;
     while ((m = WITH_MEMBER_ACCESS_RE.exec(stmt)) !== null) {
       const member = m[1] ?? m[2] ?? '';
       if (!member || CALL_KEYWORD_BLACKLIST.has(member)) continue;
-      const access = classifyMemberAccess(stmt, m.index, m.index + m[0].length);
-      emitMemberAccess(ctx, from, withReceiver, member, access, lineNum, stmtColumn + m.index);
+      const end = m.index + m[0].length;
+      const access = classifyMemberAccess(stmt, m.index, end);
+      const col = stmtColumn + m.index;
+      const first: ChainSegment = { name: member, args: false };
+      const rest = readChainContinuation(stmt, end, first);
+      emitMemberAccess(ctx, from, withChain, member, access, lineNum, col);
+      emitChainMembers(ctx, from, stmt, m.index, [...withChain, first], rest, lineNum, col);
     }
   }
 }

@@ -12,6 +12,10 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### New Features
+
+- VBA calls and property reads now reach the right class through more kinds of receivers: a `Public` variable of a standard module used from any other file, an `Object` variable `Set` from a factory function in another module, `Me.Field.Member`, and chains such as `a.Hijo.IDCalc` typed through a `Property Get` or public field, `With` blocks included; a receiver whose type cannot be deduced still links nothing (#345).
+
 
 ## [3.1.0] - 2026-11-29
 

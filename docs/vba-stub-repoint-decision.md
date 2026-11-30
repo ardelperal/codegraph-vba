@@ -106,6 +106,22 @@ Consumer impact:
 - **Receiver typing.** Typed parameters (`ByRef a As Anexo`) now type their receiver, so `a.Member` and `With a` produce class-qualified stubs. A receiver whose type cannot be deduced never becomes a class-qualified stub; its `With` members stay `member-with` unresolved references.
 - **Known limitation.** On an incremental `codegraph sync`, a member-access stub deleted as `declined-not-found` is not re-created when the accessor is added to the class later without re-extracting the caller file. In that case run `codegraph index` (or touch the caller file) to get the edge.
 
+## What #345 changed
+
+Receiver typing ported from upstream's VB.NET logic: a typed receiver's member is that type's own member or nothing of the project's, link by link. The `repointDecision` vocabulary and the consumer filter above are unchanged; every new field is additive.
+
+- **New stub shapes.** A member access whose receiver the caller's file cannot type alone gets a stub that names what to type it by. Node and edge `metadata` carry:
+  - `receiverHead: 'global'` — a name the file never declares (only in an `Option Explicit` file, and never a parameter or local of the procedure). Typed when exactly one standard module (`.bas`) declares a `Public`/`Global` non-array variable of that name with a project type.
+  - `receiverHead: 'factory'` (+ `receiverModule` when written `Module.Factory`) — an `Object`/`Variant` local last `Set` from a factory of another file. Typed by the declared return type of the one `Public` `Function`/`Property Get` of that name in a standard module. Any other `Set` of the variable clears the binding.
+  - `receiverChain` — the hops between the head and the member (`a.Hijo.IDCalc` → `receiverType: 'Anexo'`, `receiverChain: ['Hijo']`). Each hop is typed by the one `Property Get`/`Function` or `Public` field of that name on the current type; a hop written with arguments (`Items(1)`) only matches a getter that takes parameters.
+  The stub's `qualifiedName` is the written chain (`Anexo.Hijo.IDCalc`, `gObj.Member`), so it never matches a real node by name.
+- **Extraction-side typing.** Shapes one file can type need no resolver help and produce the #334 stub `${type}.${member}`: `Me.Field.Member` (a module-level field), `Me.Prop.Member` and a receiver-less `Prop.Member` (a same-file `Property Get`/`Function` with a project return type; the getter itself also gets its `get` edge), `With Me.Prop`, and `With .Hijo` nested in a typed `With`.
+- **Resolution.** The receiver is typed through the graph, then only `${type}.${member}` is looked up, with the #334 accessor narrowing. One candidate → `reponted-to-real`, with `resolvedReceiverType` added to the edge metadata. An untypeable receiver (zero or several declarations, a primitive, `Object`/`Variant`, a qualified library type, an array) or no member → `declined-not-found`, which deletes a member-access stub exactly as #334 does. Several members → `declined-ambiguous`.
+- **Calls on globals.** A paren or statement call stub on an undeclared receiver is flagged `undeclaredReceiver: true`. Only when the name lookup ends `declined-not-found` is it retried as a global variable; on success it is repointed with `resolvedReceiverType`, otherwise it keeps its original decision.
+- **Not covered: `For Each`.** VBA's `Collection`/`Dictionary` carry no element type, so a `For Each` loop variable is typed only by its own declaration (`Dim x As C`), never guessed from the collection. A call on a function result written with arguments as the chain head (`Factory(1).Member`) is not typed either.
+- **Names match exactly.** Types and members are compared by exact name, the rule the existing typed-stub lookup already applies; a receiver declared `As EXPEDIENTE` does not reach a class named `Expediente`.
+- **Known limitation.** Same as #334: on an incremental `codegraph sync`, a stub deleted because a global, factory or hop could not be typed is not re-created when that declaration appears later in another file. Run `codegraph index` (or touch the caller file).
+
 ## Migration from the round-5 prompt
 
 | Round-5 prompt expected | Round-5 actual (shipped) | Consumer SQL change |

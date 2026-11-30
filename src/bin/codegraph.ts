@@ -3374,8 +3374,11 @@ program
         };
         console.log(chalk.bold(`\nDead code: ${report.total} symbol${report.total === 1 ? '' : 's'} (from ${report.candidates} unreferenced)\n`));
         if (unreadable.length > 0) {
-          const shown = unreadable.slice(0, 10).join(', ') + (unreadable.length > 10 ? `, ... ${unreadable.length - 10} more` : '');
-          console.log(chalk.yellow(`Warning: ${unreadable.length} VBA file${unreadable.length === 1 ? '' : 's'} could not be read (${shown}); a call in ${unreadable.length === 1 ? 'it' : 'them'} is not seen, so a row below may be used there.\n`));
+          const shown =
+            unreadable.slice(0, 10).map((file) => `${file.filePath}: ${file.reason}`).join(', ') +
+            (unreadable.length > 10 ? `, ... ${unreadable.length - 10} more (--json lists them all)` : '');
+          const one = unreadable.length === 1;
+          console.log(chalk.yellow(`Warning: ${unreadable.length} VBA file${one ? '' : 's'} could not be read (${shown}); a call in ${one ? 'it' : 'them'} is not seen, so a row below may be used there, and rows declared in ${one ? 'it' : 'them'} are not listed.\n`));
         }
         print(report.entries, report.total);
         if (report.vba.publicTotal > 0) {

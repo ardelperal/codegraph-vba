@@ -31,16 +31,23 @@
  * "public, possibly external" bucket rather than silently dropped.
  *
  * The upstream last word, "its file writes the name twice", is read the VBA
- * way ({@link vbaMentionCount}): case-insensitively, with comments blanked,
- * and skipping the procedure's own body, where a Function assigns its return
- * value through its own name and its error handler names it. Without that,
- * nearly every VBA Function would count as used by itself. And it reads every
- * VBA file, not only the files the index says depend on this one: every
- * module shares one namespace, and a member called through an object the
- * resolver could not type (`m_ObjEntorno.ColTipoDocumentos`) leaves no edge
- * that would make the caller's file a dependent. One mention anywhere outside
- * the body and comments is a use; a VBA file that cannot be read drops the
- * row, as an unreadable declaring file does upstream.
+ * way ({@link VbaMentionIndex}): case-insensitively, with comments blanked
+ * (continued ` _` comment lines and `: Rem` included), and skipping the
+ * procedure's own body, where a Function assigns its return value through its
+ * own name and its error handler names it. Without that, nearly every VBA
+ * Function would count as used by itself. And it reads every VBA file, not
+ * only the files the index says depend on this one: every module shares one
+ * namespace, and a member called through an object the resolver could not
+ * type (`m_ObjEntorno.ColTipoDocumentos`) leaves no edge that would make the
+ * caller's file a dependent. One mention anywhere outside the body and
+ * comments is a use. The corpus is read once per report, with a budget of its
+ * own, never through the capped reader the upstream rows share.
+ *
+ * When a VBA file cannot be read: a row DECLARED in it is dropped and counted
+ * as unreadable (nothing can be said about it, as upstream does for an
+ * unreadable declaring file); every other row stays listed; and the file is
+ * reported, with the reason, in `DeadCodeReport.vba.unreadableFiles`, which
+ * the CLI prints as a warning, because a call in it would not be seen.
  *
  * Read-only and query-time, like the rest of the report.
  */
@@ -78,22 +85,24 @@ const EXPRESSION_SYNTHESIZERS: ReadonlySet<string> = new Set([
 /** Class-module events VBA itself raises. */
 const CLASS_EVENT_NAMES: ReadonlySet<string> = new Set(['class_initialize', 'class_terminate']);
 
-/** `WithEvents <var>` in a class module's declarations. */
-const WITHEVENTS_VAR_RE = /^\s*(?:(?:Dim|Private|Public|Global|Static)\s+)?WithEvents\s+(\p{L}[\p{L}\p{N}_]*)/imu;
+const isUpper = (char: string): boolean => char !== '' && char !== char.toLowerCase() && char === char.toUpperCase();
+const isLower = (char: string): boolean => char !== '' && char !== char.toUpperCase() && char === char.toLowerCase();
 
 /**
- * A Dysflow test-harness module: `Test_*.bas` and the harness's helpers
- * (`TestHelper.bas`, `TestUtils.bas`). Matched on the standard module's file
- * name: the prefix `test`, in any case (VBA names are case-insensitive), then
- * `_` or an upper-case letter. The letter after the prefix is the one part
- * read with its case: it is the word boundary of a camel-case name, and
- * without it `Testamento.bas` / `testamento.bas` would be test code.
+ * A Dysflow test-harness module, by the standard module's file name. The
+ * convention, as the AGEDYS corpus writes it, is `Test_<Subject>.bas` for the
+ * suites and `TestHelper.bas` for their helper. So: the prefix `test` in any
+ * case (VBA names are case-insensitive), then either `_`, or a camel-case
+ * word boundary, an upper-case letter followed by a lower-case one
+ * (`TestHelper`, `TESTHelper`, `testHelper`). The boundary is the one part
+ * read with its case: without it `Testamento.bas` and `TESTAMENTO.bas` would
+ * be test code. A bare `Test.bas` is not a harness name the corpus uses.
  */
 export function isVbaTestModulePath(filePath: string): boolean {
   const base = path.basename(filePath.replace(/\\/g, '/'));
   if (!/\.bas$/i.test(base) || base.slice(0, 4).toLowerCase() !== 'test') return false;
   const next = base.charAt(4);
-  return next === '_' || (next !== next.toLowerCase() && next === next.toUpperCase());
+  return next === '_' || (isUpper(next) && isLower(base.charAt(5)));
 }
 
 /** A standard module (`.bas`), whose `Public` procedures are reachable from outside the project. */
@@ -115,15 +124,14 @@ function isClassModule(node: Node): boolean {
 }
 
 /**
- * The VBA candidates that are not dead code, and why. Batched: one edge query
- * for every procedure, one node-kind scan for the `Implements` stubs, and one
- * read per class module that a `<var>_<Event>` shaped name needs.
+ * The VBA candidates that are not dead code, and why. Batched, and read from
+ * the graph only (no source): one edge query for every procedure, one
+ * node-kind scan for the `Implements` stubs, and one node query for the
+ * `WithEvents` variables (the extractor's `variable` nodes carry
+ * `metadata.isWithEvents`) of the class modules a `<var>_<Event>` shaped name
+ * needs. So a handler is recognised even when its file cannot be read.
  */
-export function classifyVbaCandidates(
-  cg: CodeGraph,
-  nodes: readonly Node[],
-  readSource: ((filePath: string) => string | null) | null
-): Map<string, VbaExclusionReason> {
+export function classifyVbaCandidates(cg: CodeGraph, nodes: readonly Node[]): Map<string, VbaExclusionReason> {
   const out = new Map<string, VbaExclusionReason>();
   const procedures: Node[] = [];
   for (const node of nodes) {
@@ -157,20 +165,17 @@ export function classifyVbaCandidates(
     implementedIn.set(stub.filePath, bucket);
   }
 
-  const withEventsCache = new Map<string, Set<string>>();
-  const withEventsIn = (filePath: string): Set<string> => {
-    let vars = withEventsCache.get(filePath);
-    if (!vars) {
-      vars = new Set<string>();
-      const source = readSource?.(filePath) ?? null;
-      if (source !== null) {
-        const re = new RegExp(WITHEVENTS_VAR_RE.source, 'gimu');
-        for (const match of source.matchAll(re)) if (match[1]) vars.add(match[1].toLowerCase());
-      }
-      withEventsCache.set(filePath, vars);
-    }
-    return vars;
-  };
+  // `WithEvents` variables per class module, from the graph.
+  const classFiles = [
+    ...new Set(procedures.filter((node) => isClassModule(node) && node.name.includes('_')).map((n) => n.filePath)),
+  ];
+  const withEvents = new Map<string, Set<string>>();
+  for (const variable of classFiles.length > 0 ? cg.getNodesInFiles(classFiles) : []) {
+    if (variable.kind !== 'variable' || variable.metadata?.isWithEvents !== true) continue;
+    const bucket = withEvents.get(variable.filePath) ?? new Set<string>();
+    bucket.add(variable.name.toLowerCase());
+    withEvents.set(variable.filePath, bucket);
+  }
 
   for (const node of procedures) {
     const wiredBy = wired.get(node.id);
@@ -200,7 +205,7 @@ export function classifyVbaCandidates(
       continue;
     }
     const last = lower.lastIndexOf('_');
-    if (last > 0 && withEventsIn(node.filePath).has(lower.slice(0, last))) {
+    if (last > 0 && withEvents.get(node.filePath)?.has(lower.slice(0, last))) {
       out.set(node.id, 'eventHandlers');
     }
   }
@@ -208,74 +213,173 @@ export function classifyVbaCandidates(
 }
 
 /**
- * A VBA file's text prepared for the mention rule: lower-cased (VBA names are
- * case-insensitive), comments blanked, and where each line starts.
+ * Blank every VBA comment in `lines`, keeping each line's length so line
+ * numbers still line up. A comment starts at an apostrophe outside a string
+ * literal, at `Rem` opening a line, or at `Rem` after a `:` statement
+ * separator; and a comment whose line ends in ` _` continues onto the next
+ * line, which is then comment too. Strings are kept: `Application.Run "Name"`
+ * is a call by name. A comment is not a call, and on VBA commented-out code
+ * and "see X" notes are everywhere.
  */
-export interface VbaMentionText {
-  text: string;
-  lineStarts: number[];
-}
-
-/**
- * Blank every comment: from an apostrophe outside a string literal to the end
- * of the line, and a `Rem` statement at the start of a line. A comment is not
- * a call, and on VBA commented-out code and "see X" notes are everywhere.
- * Strings are kept: `Application.Run "Name"` is a call by name.
- */
-export function prepareVbaMentionText(source: string, filePath = ''): VbaMentionText {
-  let lines = source.toLowerCase().split('\n');
-  // A `.form.txt` / `.report.txt` ends its layout at `CodeBehindForm`; what
-  // follows is a copy of the `.cls` module, which is read on its own (with its
-  // own procedure bodies skipped), so the copy would only re-count them.
-  if (/\.(?:form|report)\.txt$/i.test(filePath)) {
-    const cut = lines.findIndex((line) => /^\s*codebehindform\s*$/.test(line));
-    if (cut >= 0) lines = [...lines.slice(0, cut), ...lines.slice(cut).map((line) => ' '.repeat(line.length))];
-  }
-  const lineStarts: number[] = [];
-  let offset = 0;
+export function blankVbaComments(lines: readonly string[]): string[] {
   const out: string[] = [];
+  let continued = false;
   for (const line of lines) {
-    lineStarts.push(offset);
-    let code = line;
-    if (/^\s*rem(?:\s|$)/.test(line)) code = '';
+    let start = -1;
+    if (continued) start = 0;
+    else if (/^\s*rem(?:\s|$)/i.test(line)) start = 0;
     else {
       let quoted = false;
-      for (let i = 0; i < line.length; i++) {
+      for (let i = 0; i < line.length && start < 0; i++) {
         const char = line[i];
         if (char === '"') quoted = !quoted;
-        else if (char === "'" && !quoted) {
-          code = line.slice(0, i);
-          break;
+        else if (quoted) continue;
+        else if (char === "'") start = i;
+        else if (char === ':') {
+          const rem = /^(\s*)rem(?:\s|$)/i.exec(line.slice(i + 1));
+          if (rem) start = i + 1 + rem[1]!.length;
         }
       }
     }
-    // Same length, so offsets and line numbers still line up.
-    const padded = code.padEnd(line.length, ' ');
-    out.push(padded);
-    offset += padded.length + 1;
+    if (start < 0) {
+      out.push(line);
+      continued = false;
+      continue;
+    }
+    out.push(line.slice(0, start).padEnd(line.length, ' '));
+    // ` _` at the end of the comment (a `\r` aside) carries it onto the next line.
+    continued = /(?:^|[ \t])_[ \t]*\r?$/.test(line.slice(start));
   }
-  return { text: out.join('\n'), lineStarts };
+  return out;
+}
+
+/** An identifier as the mention rule reads one, the same characters `mentionCount` treats as part of a name. */
+const IDENTIFIER_RE = /[\p{L}\p{N}_$]+/gu;
+
+/** Why a VBA file is missing from the mention corpus. */
+export interface VbaUnreadableFile {
+  filePath: string;
+  reason: string;
+}
+
+/** One file read for the mention corpus: its text, or why there is none. */
+export type VbaSourceRead = { text: string } | { reason: string };
+
+/** A VBA file of the corpus: its prepared lines (lower-cased, comments blanked) and its identifier counts. */
+interface VbaCorpusFile {
+  lines: string[];
+  counts: Map<string, number>;
 }
 
 /**
- * Mentions of a VBA procedure's `name` (lower-cased) outside comments and
- * outside its own body (`startLine`..`endLine`, 1-based, inclusive) when
- * `own` is set. Its own body is where a Function assigns its return value
- * (`F = x`) and names itself in its error message; neither is a use.
+ * The text the VBA mention rule reads, built ONCE per report: every VBA file,
+ * lower-cased, comments blanked ({@link blankVbaComments}), tokenised into an
+ * identifier → occurrence count map, plus the corpus-wide total per
+ * identifier. A row's question is then a couple of map lookups and a scan of
+ * its own body, not a pass over the project per row.
+ *
+ * A `.form.txt` / `.report.txt` ends its layout at `CodeBehindForm`, and what
+ * follows is a copy of the `.cls` module. When that `.cls` is in the corpus
+ * (same `VB_Name`, or the same base name) the copy is blanked, as it would
+ * only count the module a second time, own bodies included. When there is no
+ * such `.cls` the copy is the only text of the module, and it is read.
  */
-export function vbaMentionCount(
-  prepared: VbaMentionText,
-  name: string,
-  own: { startLine: number; endLine: number } | null,
-  count: (text: string, name: string, stopAt: number) => number,
-  stopAt: number
-): number {
-  if (!own) return count(prepared.text, name, stopAt);
-  const from = prepared.lineStarts[own.startLine - 1] ?? prepared.text.length;
-  const to = prepared.lineStarts[own.endLine] ?? prepared.text.length;
-  const before = count(prepared.text.slice(0, from), name, stopAt);
-  if (before >= stopAt) return before;
-  return before + count(prepared.text.slice(to), name, stopAt - before);
+export class VbaMentionIndex {
+  private readonly files = new Map<string, VbaCorpusFile | null>();
+  private readonly totals = new Map<string, number>();
+  private readonly corpus: ReadonlySet<string>;
+  readonly unreadable = new Map<string, string>();
+
+  constructor(files: readonly string[], private readonly read: (filePath: string) => VbaSourceRead) {
+    this.corpus = new Set(files);
+    const raw = new Map<string, string>();
+    for (const file of this.corpus) {
+      const result = read(file);
+      if ('text' in result) raw.set(file, result.text);
+      else {
+        this.unreadable.set(file, result.reason);
+        this.files.set(file, null);
+      }
+    }
+    const modules = new Set<string>();
+    for (const [file, text] of raw) {
+      if (/\.cls$/i.test(file)) modules.add((vbName(text) ?? baseName(file, /\.cls$/i)).toLowerCase());
+    }
+    for (const [file, text] of raw) {
+      const prepared = prepareFile(file, text, modules);
+      this.files.set(file, prepared);
+      for (const [token, count] of prepared.counts) this.totals.set(token, (this.totals.get(token) ?? 0) + count);
+    }
+  }
+
+  /** A file outside the corpus (a dependent in another language), read once on demand. */
+  private file(filePath: string): VbaCorpusFile | null {
+    if (!this.files.has(filePath)) {
+      const result = this.read(filePath);
+      if ('text' in result) this.files.set(filePath, prepareFile(filePath, result.text, new Set()));
+      else {
+        this.unreadable.set(filePath, result.reason);
+        this.files.set(filePath, null);
+      }
+    }
+    return this.files.get(filePath) ?? null;
+  }
+
+  /**
+   * What the mention rule concludes for one VBA procedure:
+   *
+   * - `unreadable` — its own file is not in the index's text, so nothing can
+   *   be said about it;
+   * - `used` — its name (case-insensitive) appears outside comments and
+   *   outside its own body (`startLine`..`endLine`) in any corpus file, or in
+   *   one of `dependents` outside the corpus. Its own body is where a Function
+   *   assigns its return value through its own name and its error handler
+   *   names it; neither is a use, and nor is its declaration line;
+   * - `dead` — nowhere else. A corpus file that could not be read is in
+   *   {@link unreadable}, for the report's warning, and does not change this.
+   */
+  outcome(node: Node, dependents: readonly string[]): 'used' | 'unreadable' | 'dead' {
+    const own = this.file(node.filePath);
+    if (own === null) return 'unreadable';
+    const name = node.name.toLowerCase();
+    let count = this.totals.get(name) ?? 0;
+    for (const file of new Set([node.filePath, ...dependents])) {
+      if (this.corpus.has(file)) continue;
+      count += this.file(file)?.counts.get(name) ?? 0;
+    }
+    const last = Math.min(node.endLine, own.lines.length);
+    for (let line = Math.max(1, node.startLine); line <= last; line++) {
+      for (const token of own.lines[line - 1]!.match(IDENTIFIER_RE) ?? []) if (token === name) count -= 1;
+    }
+    return count >= 1 ? 'used' : 'dead';
+  }
+}
+
+function prepareFile(filePath: string, text: string, modules: ReadonlySet<string>): VbaCorpusFile {
+  let lines = text.toLowerCase().split('\n');
+  if (/\.(?:form|report)\.txt$/i.test(filePath)) {
+    const cut = lines.findIndex((line) => /^\s*codebehindform\s*$/.test(line));
+    if (cut >= 0) {
+      const name = vbName(lines.slice(cut).join('\n')) ?? baseName(filePath, /\.(?:form|report)\.txt$/i);
+      if (modules.has(name.toLowerCase())) {
+        lines = [...lines.slice(0, cut), ...lines.slice(cut).map((line) => ' '.repeat(line.length))];
+      }
+    }
+  }
+  lines = blankVbaComments(lines);
+  const counts = new Map<string, number>();
+  for (const line of lines) {
+    for (const token of line.match(IDENTIFIER_RE) ?? []) counts.set(token, (counts.get(token) ?? 0) + 1);
+  }
+  return { lines, counts };
+}
+
+function vbName(text: string): string | null {
+  return /^\s*Attribute\s+VB_Name\s*=\s*"([^"]+)"/im.exec(text)?.[1] ?? null;
+}
+
+function baseName(filePath: string, ext: RegExp): string {
+  return path.basename(filePath.replace(/\\/g, '/')).replace(ext, '');
 }
 
 /** A VBA procedure that goes to the "public, possibly external" bucket instead of the list. */

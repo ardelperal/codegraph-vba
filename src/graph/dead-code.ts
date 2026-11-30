@@ -108,10 +108,10 @@ import {
   classifyVbaCandidates,
   emptyVbaExclusions,
   isVbaPublicStandardProcedure,
-  prepareVbaMentionText,
-  vbaMentionCount,
+  VbaMentionIndex,
   type VbaDeadCodeExclusions,
-  type VbaMentionText,
+  type VbaSourceRead,
+  type VbaUnreadableFile,
 } from './vba-dead-code';
 
 // =============================================================================
@@ -177,6 +177,19 @@ export const MAX_OVERRIDE_ANCESTOR_DEPTH = 8;
  */
 export const MAX_CORROBORATION_FILES = 600;
 export const MAX_CORROBORATION_BYTES = 2_000_000;
+
+/**
+ * The VBA mention corpus's own budget (`./vba-dead-code.ts`). The corpus is
+ * every VBA file of the project, read once per report, so it is NOT read
+ * through the per-row reader above: a large Access front would exhaust that
+ * reader's file cap and starve every other row of its declaring file. A VBA
+ * file is refused only when it is larger than the largest file the indexer
+ * reads, or past a corpus total no real front reaches, and each refusal is
+ * reported with its reason.
+ */
+export const MAX_VBA_MENTION_FILE_BYTES = 4_000_000;
+export const MAX_VBA_MENTION_FILES = 50_000;
+export const MAX_VBA_MENTION_BYTES = 512_000_000;
 
 /** Kinds that can carry members, i.e. whose ancestors are worth walking. */
 const CONTAINER_KINDS: ReadonlySet<NodeKind> = new Set<NodeKind>([
@@ -455,17 +468,17 @@ export interface DeadCodeReport {
      */
     mentioned: number;
     /**
-     * VBA files the mention rule could not read (missing, too large, or past
-     * the file cap). A call in one of them is invisible, so a VBA row may be
-     * listed although it is used there: the rows are kept, never dropped
-     * silently, and every surface prints this list as a warning.
+     * VBA files the mention rule could not read, each with the reason
+     * (missing, larger than {@link MAX_VBA_MENTION_FILE_BYTES}, past the
+     * corpus budget, or refused by the caller's reader), sorted by path. The
+     * contract: a row DECLARED in one of these files is dropped and counted in
+     * {@link DeadCodeExclusions.unreadable}; every other row stays listed, as
+     * a call in these files would not be seen; and the files are reported here,
+     * which the CLI prints as a warning (`unreadableVbaFiles` in `--json`).
      */
-    unreadableFiles: string[];
+    unreadableFiles: VbaUnreadableFile[];
   };
 }
-
-/** What the VBA mention rule concluded for one row. */
-type VbaMentionOutcome = 'used' | 'unreadable' | 'dead';
 
 export interface DeadCodeQuery {
   kinds?: readonly NodeKind[];
@@ -544,11 +557,10 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
   // in place of the export rules, which would otherwise drop every VBA row.
   const vbaExcluded = emptyVbaExclusions();
   let vbaMentioned = 0;
-  const unreadableVbaFiles = new Set<string>();
+  let vbaIndex: VbaMentionIndex | null = null;
   const vbaReasons = classifyVbaCandidates(
     cg,
-    candidates.map((row) => row.node),
-    readSource
+    candidates.map((row) => row.node)
   );
 
   // ---- the cheap, per-row rules -------------------------------------------
@@ -685,14 +697,6 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
       }
       return sources.get(file) ?? null;
     };
-    const preparedVba = new Map<string, VbaMentionText | null>();
-    const readVba = (file: string): VbaMentionText | null => {
-      if (!preparedVba.has(file)) {
-        const source = read(file);
-        preparedVba.set(file, source === null ? null : prepareVbaMentionText(source, file));
-      }
-      return preparedVba.get(file) ?? null;
-    };
     // The set to search is the declaring file plus everything the index says
     // reaches into it — the same set a call could have come from. Computed once
     // per file, not once per candidate.
@@ -702,47 +706,17 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
       if (!scopes.has(file)) scopes.set(file, [file, ...cg.getFileDependents(file)]);
     }
     // VBA modules share one namespace, so a VBA row is checked against every
-    // VBA file (see `./vba-dead-code.ts`). Asked once, and only when needed.
-    const vbaFiles = kept.some((row) => row.node.language === 'vba')
-      ? cg.getFiles().filter((record) => record.language === 'vba').map((record) => record.path)
-      : [];
-
-    /**
-     * The VBA reading of "its file writes the name twice": case-insensitive,
-     * comments blanked, the procedure's own body skipped (a Function returns
-     * by assigning its own name, and its error handler names it), and every
-     * VBA file searched. One mention outside the body is a use. A file that
-     * cannot be read is recorded for the warning, not treated as a use: the
-     * row stays listed, so dead code is never hidden silently. Only when the
-     * declaring file itself cannot be read is the row unreadable.
-     */
-    const vbaOutcome = (node: Node, scope: readonly string[]): VbaMentionOutcome => {
-      if (readVba(node.filePath) === null) {
-        unreadableVbaFiles.add(node.filePath);
-        return 'unreadable';
-      }
-      const name = node.name.toLowerCase();
-      const body = { startLine: node.startLine, endLine: node.endLine };
-      for (const file of new Set([node.filePath, ...scope, ...vbaFiles])) {
-        const prepared = readVba(file);
-        if (prepared === null) {
-          unreadableVbaFiles.add(file);
-          continue;
-        }
-        if (vbaMentionCount(prepared, name, file === node.filePath ? body : null, mentionCount, 1) >= 1) {
-          return 'used';
-        }
-      }
-      return 'dead';
-    };
-    // Every VBA file the rule could not read is named, whether or not a row
-    // reached it before finding a use, so the warning does not depend on order.
-    for (const file of vbaFiles) if (readVba(file) === null) unreadableVbaFiles.add(file);
+    // VBA file (see `./vba-dead-code.ts`). The corpus is built once, with its
+    // own reader and budget, and only when a VBA row needs it.
+    if (kept.some((row) => row.node.language === 'vba')) {
+      const vbaFiles = cg.getFiles().filter((record) => record.language === 'vba').map((record) => record.path);
+      vbaIndex = new VbaMentionIndex(vbaFiles, vbaSourceReader(cg, query.readSource === undefined ? undefined : readSource));
+    }
 
     for (const row of kept) {
       const scope = scopes.get(row.node.filePath) ?? [row.node.filePath];
       if (row.node.language === 'vba') {
-        const outcome = vbaOutcome(row.node, scope);
+        const outcome = vbaIndex!.outcome(row.node, scope);
         if (outcome === 'unreadable') {
           excluded.unreadable += 1;
           continue;
@@ -835,7 +809,11 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
       publicEntries: publicRanked.slice(0, limit),
       publicTotal: publicRanked.length,
       mentioned: vbaMentioned,
-      unreadableFiles: [...unreadableVbaFiles].sort(),
+      unreadableFiles: vbaIndex
+        ? [...vbaIndex.unreadable]
+            .map(([filePath, reason]) => ({ filePath, reason }))
+            .sort((a, b) => (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : 0))
+        : [],
     },
   };
 }
@@ -860,6 +838,48 @@ function defaultSourceReader(cg: CodeGraph): (filePath: string) => string | null
     } catch {
       return null;
     }
+  };
+}
+
+/**
+ * The reader of the VBA mention corpus, with its own budget
+ * ({@link MAX_VBA_MENTION_FILE_BYTES}, {@link MAX_VBA_MENTION_FILES},
+ * {@link MAX_VBA_MENTION_BYTES}) and a reason for every file it does not
+ * return. A caller that injected its own reader (the viewer's chokepoint) is
+ * still the one that opens every file; only its `null` has no finer reason.
+ */
+function vbaSourceReader(
+  cg: CodeGraph,
+  custom: ((filePath: string) => string | null) | undefined
+): (filePath: string) => VbaSourceRead {
+  const root = cg.getProjectRoot();
+  let files = 0;
+  let bytes = 0;
+  return (filePath: string): VbaSourceRead => {
+    if (files >= MAX_VBA_MENTION_FILES || bytes >= MAX_VBA_MENTION_BYTES) {
+      return { reason: `past the VBA mention budget (${MAX_VBA_MENTION_FILES} files / ${MAX_VBA_MENTION_BYTES} bytes)` };
+    }
+    let text: string | null = null;
+    if (custom) {
+      text = custom(filePath);
+      if (text === null) return { reason: 'could not be read' };
+    } else {
+      try {
+        const absolute = lexicalPathWithinRoot(root, filePath);
+        if (absolute === null) return { reason: 'outside the project root' };
+        const stat = fs.statSync(absolute);
+        if (!stat.isFile()) return { reason: 'missing or unreadable' };
+        if (stat.size > MAX_VBA_MENTION_FILE_BYTES) {
+          return { reason: `larger than ${MAX_VBA_MENTION_FILE_BYTES} bytes (${stat.size})` };
+        }
+        text = fs.readFileSync(absolute, 'utf8');
+      } catch {
+        return { reason: 'missing or unreadable' };
+      }
+    }
+    files += 1;
+    bytes += text.length;
+    return { text };
   };
 }
 

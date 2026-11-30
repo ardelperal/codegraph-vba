@@ -67,3 +67,18 @@ End Sub
 Sub Implicita()
     Debug.Print "implicit"
 End Sub
+
+' A comment that continues onto the next line with " _" is still a comment, _
+  so this line naming ContinuedTarget is not a call.
+Private Sub ContinuedTarget()
+    Debug.Print "continued": Rem RemTarget is named only in this Rem comment
+End Sub
+
+Private Sub RemTarget()
+    Debug.Print "rem"
+End Sub
+
+' Called only from the code of Form_Orphan.form.txt, which has no .cls of its own.
+Public Sub OrphanTarget()
+    Debug.Print "orphan"
+End Sub

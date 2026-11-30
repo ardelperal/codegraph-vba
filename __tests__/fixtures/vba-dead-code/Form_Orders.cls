@@ -18,7 +18,7 @@ Private Sub cmdSave_Click()
     Me.cmdSave.Caption = "Saved"
 End Sub
 
-' Report-shaped event name on a control that the layout does not declare.
+' Control event procedure for a control the layout does not declare.
 Private Sub txtGhost_AfterUpdate()
     Debug.Print "ghost"
 End Sub

@@ -448,8 +448,24 @@ export interface DeadCodeReport {
     publicEntries: DeadCodeEntry[];
     /** Public entries before the limit — always the real number. */
     publicTotal: number;
+    /**
+     * Of {@link DeadCodeExclusions.mentioned}, the VBA rows. Their name is
+     * read the VBA way: outside comments and the procedure's own body, in any
+     * VBA file of the project (see `./vba-dead-code.ts`).
+     */
+    mentioned: number;
+    /**
+     * VBA files the mention rule could not read (missing, too large, or past
+     * the file cap). A call in one of them is invisible, so a VBA row may be
+     * listed although it is used there: the rows are kept, never dropped
+     * silently, and every surface prints this list as a warning.
+     */
+    unreadableFiles: string[];
   };
 }
+
+/** What the VBA mention rule concluded for one row. */
+type VbaMentionOutcome = 'used' | 'unreadable' | 'dead';
 
 export interface DeadCodeQuery {
   kinds?: readonly NodeKind[];
@@ -527,6 +543,8 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
   // procedures, design expressions, `Implements` members): its own rules run
   // in place of the export rules, which would otherwise drop every VBA row.
   const vbaExcluded = emptyVbaExclusions();
+  let vbaMentioned = 0;
+  const unreadableVbaFiles = new Set<string>();
   const vbaReasons = classifyVbaCandidates(
     cg,
     candidates.map((row) => row.node),
@@ -689,41 +707,62 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
       ? cg.getFiles().filter((record) => record.language === 'vba').map((record) => record.path)
       : [];
 
+    /**
+     * The VBA reading of "its file writes the name twice": case-insensitive,
+     * comments blanked, the procedure's own body skipped (a Function returns
+     * by assigning its own name, and its error handler names it), and every
+     * VBA file searched. One mention outside the body is a use. A file that
+     * cannot be read is recorded for the warning, not treated as a use: the
+     * row stays listed, so dead code is never hidden silently. Only when the
+     * declaring file itself cannot be read is the row unreadable.
+     */
+    const vbaOutcome = (node: Node, scope: readonly string[]): VbaMentionOutcome => {
+      if (readVba(node.filePath) === null) {
+        unreadableVbaFiles.add(node.filePath);
+        return 'unreadable';
+      }
+      const name = node.name.toLowerCase();
+      const body = { startLine: node.startLine, endLine: node.endLine };
+      for (const file of new Set([node.filePath, ...scope, ...vbaFiles])) {
+        const prepared = readVba(file);
+        if (prepared === null) {
+          unreadableVbaFiles.add(file);
+          continue;
+        }
+        if (vbaMentionCount(prepared, name, file === node.filePath ? body : null, mentionCount, 1) >= 1) {
+          return 'used';
+        }
+      }
+      return 'dead';
+    };
+    // Every VBA file the rule could not read is named, whether or not a row
+    // reached it before finding a use, so the warning does not depend on order.
+    for (const file of vbaFiles) if (readVba(file) === null) unreadableVbaFiles.add(file);
+
     for (const row of kept) {
       const scope = scopes.get(row.node.filePath) ?? [row.node.filePath];
-      let own: string | VbaMentionText | null = null;
-      let mentions = 0;
       if (row.node.language === 'vba') {
-        // VBA: case-insensitive, comments are not uses, and the procedure's
-        // own body is skipped — a Function returns by assigning its own name
-        // and its error handler names it. So the declaration is not counted
-        // either, and one mention anywhere else is a use.
-        const name = row.node.name.toLowerCase();
-        const body = { startLine: row.node.startLine, endLine: row.node.endLine };
-        own = readVba(row.node.filePath);
-        let blind = false;
-        for (const file of new Set([row.node.filePath, ...scope, ...vbaFiles])) {
-          const prepared = readVba(file);
-          if (prepared === null) {
-            blind = true;
-            continue;
-          }
-          const isOwn = file === row.node.filePath;
-          mentions += vbaMentionCount(prepared, name, isOwn ? body : null, mentionCount, 1 - mentions);
-          if (mentions >= 1) break;
+        const outcome = vbaOutcome(row.node, scope);
+        if (outcome === 'unreadable') {
+          excluded.unreadable += 1;
+          continue;
         }
-        // Normalised to the shared threshold below. A VBA file we could not
-        // read may hold the call: the row is dropped as unreadable.
-        if (mentions >= 1) mentions = 2;
-        else if (blind) own = null;
-      } else {
-        for (const file of scope) {
-          const source = read(file);
-          if (file === row.node.filePath) own = source;
-          if (source === null) continue;
-          mentions += mentionCount(source, row.node.name, 2 - mentions);
-          if (mentions >= 2) break;
+        if (outcome === 'used') {
+          excluded.mentioned += 1;
+          vbaMentioned += 1;
+          continue;
         }
+        confirmed.push(row);
+        continue;
+      }
+      let own: string | null = null;
+      let mentions = 0;
+      for (const file of scope) {
+        const source = read(file);
+        if (file === row.node.filePath) own = source;
+        if (source === null) continue;
+        mentions += mentionCount(source, row.node.name, 2 - mentions);
+        if (mentions >= 2) break;
       }
       // Its OWN file has to be readable: the declaration itself is one of the
       // two mentions, so an unreadable declaring file makes the count meaningless.
@@ -795,6 +834,8 @@ export function buildDeadCodeReport(cg: CodeGraph, query: DeadCodeQuery = {}): D
       excluded: vbaExcluded,
       publicEntries: publicRanked.slice(0, limit),
       publicTotal: publicRanked.length,
+      mentioned: vbaMentioned,
+      unreadableFiles: [...unreadableVbaFiles].sort(),
     },
   };
 }

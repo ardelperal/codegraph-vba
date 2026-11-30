@@ -803,14 +803,14 @@ On VBA / Access it also leaves out what Access runs without a call in the source
 - Dysflow test-harness modules (`Test_*.bas`, `TestHelper.bas`), counted as test code;
 - modules, classes, labels, parameters and every other non-procedure node.
 
-On VBA the "written a second time" check ignores case, comments and the procedure's own body, where a Function assigns its return value through its own name; a string such as `Application.Run "Name"` still counts as a use.
+On VBA the "written a second time" check reads every VBA file and ignores case, comments and the procedure's own body, where a Function assigns its return value through its own name; a string such as `Application.Run "Name"` still counts as a use. If a VBA file cannot be read, the rows stay listed and the report prints a `Warning:` line naming the file (`unreadableVbaFiles` in `--json`), because a call in that file would not be seen.
 
-A `Public` procedure in a standard `.bas` module that nothing calls is listed apart, under **Public, possibly external**: a macro, another database or `Application.Run` may call it. The last line counts every exclusion.
+A `Public` procedure in a standard `.bas` module that nothing calls is listed apart, under **Public, possibly external**: a macro, another database or `Application.Run` may call it. That includes a procedure with no access modifier, which VBA makes Public. The last line counts every exclusion. `--limit` takes a whole number of 1 or more (default 200) and applies to each list; anything else exits 1.
 
 ```bash
 codegraph-vba dead-code                 # Current project
 codegraph-vba dead-code -p ../front     # Another project
-codegraph-vba dead-code --json          # entries, publicPossiblyExternal, excluded, vbaExcluded
+codegraph-vba dead-code --json          # entries, publicPossiblyExternal, excluded, vbaExcluded, unreadableVbaFiles
 ```
 
 ---

@@ -62,3 +62,8 @@ End Sub
 Public Sub Runner()
     Application.Run "RunByName"
 End Sub
+
+' No access modifier: in a standard module that is Public by default.
+Sub Implicita()
+    Debug.Print "implicit"
+End Sub

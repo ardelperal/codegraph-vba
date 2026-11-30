@@ -78,6 +78,8 @@ import { groupFilesByPackage, packageGroupTitle, packageListingTitle } from '../
 import { buildTypeHierarchy, canHaveHierarchy, MAX_DESCENDANTS, MAX_DESCENDANT_DEPTH } from '../graph/type-hierarchy';
 import { isTestCode, testCodeReading } from '../graph/test-code';
 import type { Node, Edge, Language } from '../types';
+import type { DeadCodeExclusions } from '../graph/dead-code';
+import type { VbaDeadCodeExclusions } from '../graph/vba-dead-code';
 import { isTestPath } from '../search/query-utils';
 
 // Decided once, before `--color`/`--no-color` are stripped from argv below
@@ -3264,8 +3266,16 @@ program
     }
   });
 
-/** The sentence under the dead code list, one phrase per exclusion that fired. */
-const DEAD_CODE_EXCLUSION_PHRASES: Record<string, string> = {
+/**
+ * The sentence under the dead code list, one phrase per exclusion that fired.
+ * Typed against the report's exclusion keys, so a new rule without a phrase
+ * fails to compile. `vbaMentioned` is the VBA share of `mentioned`, printed
+ * apart because the VBA rule reads differently (`src/graph/vba-dead-code.ts`).
+ */
+const DEAD_CODE_EXCLUSION_PHRASES: Record<
+  keyof DeadCodeExclusions | keyof VbaDeadCodeExclusions | 'vbaMentioned',
+  string
+> = {
   tests: 'in test code',
   generated: 'in generated files',
   exported: 'exported',
@@ -3282,6 +3292,7 @@ const DEAD_CODE_EXCLUSION_PHRASES: Record<string, string> = {
   unresolvedName: 'sharing an unresolved name',
   ambiguousName: 'sharing a name with a referenced symbol',
   mentioned: 'written more than once in a file that can reach them',
+  vbaMentioned: 'named again outside comments and their own body in a VBA file',
   unreadable: 'in unreadable files',
   nested: 'folded into a dead container',
   nonProcedure: 'VBA structure nodes, not procedures',
@@ -3302,9 +3313,15 @@ program
   .command('dead-code [path]')
   .description('List symbols nothing in the index reaches, minus event procedures, expression/SQL-called functions, Implements members and test code; VBA public standard-module procedures are listed apart as "public, possibly external"')
   .option('-p, --path <path>', 'Project path')
-  .option('-l, --limit <number>', 'Rows per list', '200')
+  .option('-l, --limit <number>', 'Rows per list (whole number, 1 or more)', '200')
   .option('-j, --json', 'Output as JSON')
   .action(async (pathArg: string | undefined, options: { path?: string; limit?: string; json?: boolean }) => {
+    const rawLimit = (options.limit ?? '200').trim();
+    const limit = /^\d+$/.test(rawLimit) ? Number(rawLimit) : NaN;
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      error(`--limit must be a whole number of 1 or more (got "${options.limit}")`);
+      process.exit(1);
+    }
     const projectPath = resolveProjectPath(options.path ?? pathArg);
 
     try {
@@ -3316,8 +3333,8 @@ program
       const cg = await openIndexToRead(projectPath);
       try {
         const { buildDeadCodeReport } = await import('../graph/dead-code');
-        const limit = Math.max(1, parseInt(options.limit || '200', 10) || 200);
         const report = buildDeadCodeReport(cg, { limit });
+        const unreadable = report.vba.unreadableFiles;
         const row = (entry: (typeof report.entries)[number]) => ({
           name: entry.node.name,
           qualifiedName: entry.node.qualifiedName,
@@ -3341,6 +3358,10 @@ program
             },
             excluded: report.excluded,
             vbaExcluded: report.vba.excluded,
+            vbaMentioned: report.vba.mentioned,
+            // VBA files the mention rule could not read: a call in them is not
+            // seen, so a listed row may be used there.
+            unreadableVbaFiles: unreadable,
           }, null, 2));
           return;
         }
@@ -3352,17 +3373,26 @@ program
           if (total > entries.length) console.log(chalk.dim(`  ... and ${total - entries.length} more (--limit or --json)`));
         };
         console.log(chalk.bold(`\nDead code: ${report.total} symbol${report.total === 1 ? '' : 's'} (from ${report.candidates} unreferenced)\n`));
+        if (unreadable.length > 0) {
+          const shown = unreadable.slice(0, 10).join(', ') + (unreadable.length > 10 ? `, ... ${unreadable.length - 10} more` : '');
+          console.log(chalk.yellow(`Warning: ${unreadable.length} VBA file${unreadable.length === 1 ? '' : 's'} could not be read (${shown}); a call in ${unreadable.length === 1 ? 'it' : 'them'} is not seen, so a row below may be used there.\n`));
+        }
         print(report.entries, report.total);
         if (report.vba.publicTotal > 0) {
           console.log(chalk.bold(`\nPublic, possibly external: ${report.vba.publicTotal}`));
           console.log(chalk.dim('  Public procedures in standard modules: a macro, another database or Application.Run may call them.\n'));
           print(report.vba.publicEntries, report.vba.publicTotal);
         }
-        const counts = { ...report.excluded, ...report.vba.excluded } as Record<string, number>;
-        const phrases = Object.entries(counts)
+        const counts: Record<keyof typeof DEAD_CODE_EXCLUSION_PHRASES, number> = {
+          ...report.excluded,
+          ...report.vba.excluded,
+          mentioned: report.excluded.mentioned - report.vba.mentioned,
+          vbaMentioned: report.vba.mentioned,
+        };
+        const phrases = (Object.entries(counts) as Array<[keyof typeof DEAD_CODE_EXCLUSION_PHRASES, number]>)
           .filter(([, count]) => count > 0)
           .sort((a, b) => b[1] - a[1])
-          .map(([reason, count]) => `${count} ${DEAD_CODE_EXCLUSION_PHRASES[reason] ?? reason}`);
+          .map(([reason, count]) => `${count} ${DEAD_CODE_EXCLUSION_PHRASES[reason]}`);
         if (phrases.length > 0) console.log(chalk.dim(`\nNot listed: ${phrases.join(', ')}.`));
         if (!report.corroborated) console.log(chalk.dim('Rows were not checked against source text.'));
         console.log();

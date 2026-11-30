@@ -84,12 +84,16 @@ const WITHEVENTS_VAR_RE = /^\s*(?:(?:Dim|Private|Public|Global|Static)\s+)?WithE
 /**
  * A Dysflow test-harness module: `Test_*.bas` and the harness's helpers
  * (`TestHelper.bas`, `TestUtils.bas`). Matched on the standard module's file
- * name: `Test` followed by `_` or an upper-case letter, so `Testamento.bas`
- * is not caught.
+ * name: the prefix `test`, in any case (VBA names are case-insensitive), then
+ * `_` or an upper-case letter. The letter after the prefix is the one part
+ * read with its case: it is the word boundary of a camel-case name, and
+ * without it `Testamento.bas` / `testamento.bas` would be test code.
  */
 export function isVbaTestModulePath(filePath: string): boolean {
   const base = path.basename(filePath.replace(/\\/g, '/'));
-  return /\.bas$/i.test(base) && (/^test_/i.test(base) || /^Test\p{Lu}/u.test(base));
+  if (!/\.bas$/i.test(base) || base.slice(0, 4).toLowerCase() !== 'test') return false;
+  const next = base.charAt(4);
+  return next === '_' || (next !== next.toLowerCase() && next === next.toUpperCase());
 }
 
 /** A standard module (`.bas`), whose `Public` procedures are reachable from outside the project. */
@@ -276,5 +280,9 @@ export function vbaMentionCount(
 
 /** A VBA procedure that goes to the "public, possibly external" bucket instead of the list. */
 export function isVbaPublicStandardProcedure(node: Node): boolean {
-  return node.language === 'vba' && node.visibility === 'public' && isVbaStandardModulePath(node.filePath);
+  // Anything not declared `Private` is Public in a standard module, including
+  // a procedure written with no access modifier at all (VBA's default). The
+  // extractor records that as 'public' already; a node with no recorded
+  // visibility is read the same way rather than claimed dead.
+  return node.language === 'vba' && node.visibility !== 'private' && isVbaStandardModulePath(node.filePath);
 }

@@ -22,7 +22,7 @@ import { isTestFile, kindBonus, nameMatchBonus, scorePathRelevance } from '../se
 import { parseQuery, boundedEditDistance, type ParsedQuery } from '../search/query-parser';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { splitIdentifierSegments } from '../search/identifier-segments';
-import { isModuleKey, referenceNameTail, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './reference-tail';
+import { isModuleKey, referenceNameTail, vbaNameKey, MEMBER_TAIL_SQL, MODULE_PARKED_SQL } from './reference-tail';
 import { ParameterFlowQueries } from './parameter-flow-queries';
 import { synthesizedEdgeSql } from './synthesized-edge';
 import { NAME_SUBSTRING_KINDS, buildNameSubstringIndex, searchNameSubstring, type NameSubstringIndex, type ScanOrder } from './name-substring-index';
@@ -4819,6 +4819,40 @@ export class QueryBuilder {
   }
 
   /**
+   * Issue #346: insert references already parked as `failed` under the given
+   * tail — a VBA member access whose call stub found no accessor (see the
+   * resolver's `parkVbaMemberAccess`). Its stub was the only record of the
+   * access, so the row is what a later sync's #1240 retry can find.
+   */
+  insertFailedReferences(refs: Array<UnresolvedReference & { nameTail: string }>): void {
+    if (refs.length === 0) return;
+    const insert = this.db.transaction(() => {
+      const rows: unknown[][] = [];
+      for (const ref of refs) {
+        rows.push([
+          ref.fromNodeId,
+          ref.referenceName,
+          ref.referenceKind,
+          ref.line,
+          ref.column,
+          ref.candidates ? JSON.stringify(ref.candidates) : null,
+          ref.filePath ?? '',
+          ref.language ?? 'unknown',
+          ref.metadata ? JSON.stringify(ref.metadata) : null,
+          ref.nameTail,
+        ]);
+      }
+      this.runBatched(
+        'insertFailedRefs',
+        "INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, candidates, file_path, language, metadata, status, name_tail) VALUES ",
+        "(?,?,?,?,?,?,?,?,?,'failed',?)",
+        rows
+      );
+    });
+    insert();
+  }
+
+  /**
    * Delete unresolved references from a node
    */
   deleteUnresolvedByNode(nodeId: string): void {
@@ -5428,6 +5462,13 @@ export class QueryBuilder {
       for (const row of found) rows.set(row.id, row);
     }
 
+    // Issue #346: a VBA reference waits for its name in any case — `a.codigo`
+    // for `Property Get Codigo`, `"qrypendientes"` for `qryPendientes` — so
+    // VBA's failed rows are looked up by their tail without case too, under
+    // the same per-name ceiling. Only in a project that holds VBA files: the
+    // read is not indexed (no schema change), so no other project pays for it.
+    for (const row of this.getFailedVbaReferencesByTailIgnoringCase(names, perNameCeiling)) rows.set(row.id, row);
+
     return [...rows.values()].map((row) => ({
       fromNodeId: row.from_node_id,
       referenceName: row.reference_name,
@@ -5440,6 +5481,38 @@ export class QueryBuilder {
       metadata: row.metadata ? safeJsonParse(row.metadata, undefined) : undefined,
       rowId: row.id,
     }));
+  }
+
+  /**
+   * Issue #346: the failed VBA rows whose tail is one of `names` without
+   * regard to case (see {@link vbaNameKey}), skipping a key more than
+   * `perNameCeiling` rows wait for. Empty, without a read of the table, in a
+   * project with no VBA file.
+   */
+  private getFailedVbaReferencesByTailIgnoringCase(names: readonly string[], perNameCeiling: number): UnresolvedRefRow[] {
+    const keys = [...new Set(names.filter((name) => name.length > 0 && !isModuleKey(name)).map(vbaNameKey))];
+    if (keys.length === 0 || !this.hasFilesOfLanguage('vba')) return [];
+    const where = "status = 'failed' AND language = 'vba'";
+    const counts = new Map<string, number>();
+    for (let i = 0; i < keys.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = keys.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const found = this.db
+        .prepare(`SELECT lower(name_tail) AS key, COUNT(*) AS count FROM unresolved_refs WHERE ${where} AND lower(name_tail) IN (${placeholders}) GROUP BY lower(name_tail)`)
+        .all(...chunk) as Array<{ key: string; count: number }>;
+      for (const row of found) counts.set(row.key, row.count);
+    }
+    const retryKeys = [...counts].filter(([, count]) => count <= perNameCeiling).map(([key]) => key);
+    const rows: UnresolvedRefRow[] = [];
+    for (let i = 0; i < retryKeys.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = retryKeys.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const found = this.db
+        .prepare(`SELECT * FROM unresolved_refs WHERE ${where} AND lower(name_tail) IN (${placeholders})`)
+        .all(...chunk) as UnresolvedRefRow[];
+      for (const row of found) rows.push(row);
+    }
+    return rows;
   }
 
   /**
